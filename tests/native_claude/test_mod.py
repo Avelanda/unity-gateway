@@ -792,6 +792,70 @@ def test_savings_tracking_obeys_cli_session_controls(native_binary, tmp_path):
         shutil.rmtree(controls.parent)
 
 
+@pytest.mark.parametrize(
+    ("model", "wire_model", "recipe"),
+    [
+        ("databricks-claude-opus-4-8", "databricks-claude-opus-4-8", None),
+        ("system.ai.claude-opus-4-8", "system.ai.claude-opus-4-8", "task_v3"),
+        ("ug-auto-legacy", "databricks-claude-opus-4-8", None),
+        ("ug-auto-uc", "system.ai.claude-opus-4-8", "task_v3"),
+        ("opus", "system.ai.claude-opus-4-8", "task_v3"),
+    ],
+)
+def test_recipe_metadata_matches_gateway_model_route(
+    native_binary, tmp_path, model, wire_model, recipe
+):
+    auto = model.startswith("ug-auto-")
+    env = {
+        "ENABLE_SMART_ROUTING_V2": "0",
+        "ENABLE_SMART_ROUTING_SUBAGENT_ONLY": "1",
+        "SMART_ROUTER_CONFIG_VERSION": "subagent_auto_v0",
+        "ENABLE_SMART_ROUTER_AUTO_MODE": "1" if auto else "0",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": wire_model,
+        "SMART_ROUTER_NAME": "task_v3",
+    }
+    root = tmp_path / "routed"
+    managed = None
+    if Path("/etc/claude-code/managed-settings.json").is_file():
+        managed = _enable_header_mod({}, root / "managed-mod")
+        managed["env"] = {
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "CLAUDE_CODE_USE_GATEWAY": "1",
+        }
+    reply = {
+        "content": [{"type": "text", "text": "done"}],
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+    with messages_api([reply]) as (api, requests):
+        with Session(
+            native_binary,
+            root,
+            env,
+            api=api,
+            model=model,
+            managed_settings=managed,
+            launch_settings={"modelOverrides": {model: wire_model}} if auto else {},
+            auto_picker={
+                "model": model,
+                "mainModel": wire_model,
+                "storeKey": "recipe-test-main",
+                "description": "Auto fixture",
+                "models": [{"model": wire_model, "label": "Fixture", "autoModel": model}],
+            }
+            if auto
+            else None,
+        ) as session:
+            assert session.send("Reply done.")["result"] == "done"
+    assert requests
+    for request in requests:
+        assert request["model"] == wire_model
+        assert request["caller_field"] == "keep"
+        if recipe is None:
+            assert "smart_router_recipe_name" not in request
+        else:
+            assert request["smart_router_recipe_name"] == recipe
+
+
 def test_managed_recipe_mod_owns_the_extra_body_write(native_binary, tmp_path):
     """The managed policy-tier mod carries the recipe; the session mod never touches the body.
 
@@ -806,7 +870,12 @@ def test_managed_recipe_mod_owns_the_extra_body_write(native_binary, tmp_path):
     }
     controls = session_env.start_session(env)
     try:
-        with Session(native_binary, tmp_path / "routed", env) as session:
+        with Session(
+            native_binary,
+            tmp_path / "routed",
+            env,
+            model="system.ai.claude-opus-4-8",
+        ) as session:
             assert session.observe()["body"] == {
                 "caller_field": "keep",
                 "smart_router_recipe_name": "task_v3",

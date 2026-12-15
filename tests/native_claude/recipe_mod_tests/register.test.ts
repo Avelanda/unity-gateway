@@ -9,6 +9,8 @@ const routed = { ENABLE_SMART_ROUTING_V2: '0', ENABLE_SMART_ROUTING_SUBAGENT_ONL
 
 function setup(on: On, env: Record<string, string | undefined>, version = '2.1.290') {
   on('session.version', () => ({ value: { version } }));
+  on('session.model', () => ({ value: env.ANTHROPIC_MODEL ?? 'system.ai.claude-opus-4-8' }));
+  on('settings.read', () => ({ value: {} }));
   on('env.get', ($, e) => ({ value: env[e.name] }));
   on('env.set', ($, e) => { env[e.name] = e.value; return { value: undefined }; });
   on('session.start', ($, e) => ({ cwd: e.cwd }));
@@ -17,7 +19,7 @@ function setup(on: On, env: Record<string, string | undefined>, version = '2.1.2
 
 // The one-chunk turn the gated tests step through, with the stream's recorded expectations.
 const turn = (on: On) => {
-  const event = { turnId: 'parent', index: 0, model: 'parent-model', messageCount: 1 } as const;
+  const event = { turnId: 'parent', index: 0, model: 'system.ai.claude-opus-4-8', messageCount: 1 } as const;
   const chunk = { kind: 'text', index: 0, text: 'Answer' } as const;
   const result = {
     turnId: event.turnId, index: event.index, answer: chunk.text, toolUses: [],
@@ -76,6 +78,50 @@ test('the default recipe preserves caller fields', async ($, on) => {
   expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ caller_field: 'keep', [RECIPE_FIELD]: 'stable' });
 });
 
+test('legacy model routes remove stale recipe fields before launch and every request', async ($, on) => {
+  const env = setup(on, { ...routed, ANTHROPIC_MODEL: 'databricks-claude-opus-4-8',
+    SMART_ROUTER_NAME: 'task_v3', CLAUDE_CODE_EXTRA_BODY: '{"caller_field":"keep","smart_router_recipe_name":"stale"}' });
+  on('turn.step', async function* ($, e) {
+    return {turnId: e.turnId, index: e.index, answer: 'Done', toolUses: [], stopReason: 'end_turn', usage: null};
+  });
+  await $.session.start(start);
+  expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({caller_field: 'keep'});
+  // The request's model, not the session's root model, selects the gateway pipeline.
+  for (const [model, recipe] of [
+    ['system.ai.claude-opus-4-8', 'task_v3'],
+    ['databricks-claude-opus-4-8', undefined],
+    ['custom.schema.endpoint', 'task_v3'],
+    ['claude-opus-4-8', undefined],
+    ['catalog..endpoint', undefined],
+    ['catalog.schema.endpoint.extra', 'task_v3'],
+    ['system.ai.claude-opus-4-8[1m]', 'task_v3'],
+  ] as const) {
+    env.CLAUDE_CODE_EXTRA_BODY = '{"caller_field":"keep","smart_router_recipe_name":"stale"}';
+    const stream = $.turn.step({turnId: model, agentId: 'child', index: 0, model, messageCount: 1});
+    await stream.next();
+    expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual(recipe === undefined
+      ? {caller_field: 'keep'} : {caller_field: 'keep', smart_router_recipe_name: recipe});
+  }
+});
+
+test('a provider-service header keeps attribution for its bare upstream model', async ($, on) => {
+  const env = setup(on, {...routed, ANTHROPIC_MODEL: 'claude-opus-4-8', SMART_ROUTER_NAME: 'task_v3',
+    ANTHROPIC_CUSTOM_HEADERS: 'X-Team: keep\r\ndAtAbRiCkS-mOdEl-PrOvIdEr-SeRvIcE: catalog.schema.provider',
+    CLAUDE_CODE_EXTRA_BODY: body});
+  await $.session.start(start);
+  expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({caller_field: 'keep', smart_router_recipe_name: 'task_v3'});
+});
+
+test('legacy routing does not add an empty body or a disabled field', async ($, on) => {
+  const env = setup(on, {...routed, ANTHROPIC_MODEL: 'databricks-claude-opus-4-8'});
+  await $.session.start(start);
+  expect(env.CLAUDE_CODE_EXTRA_BODY).toBeUndefined();
+  env.ENABLE_SMART_ROUTING_SUBAGENT_ONLY = '0';
+  env.CLAUDE_CODE_EXTRA_BODY = '{"caller_field":"keep","smart_router_recipe_name":"DISABLED"}';
+  await $.session.start(start);
+  expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({caller_field: 'keep'});
+});
+
 test('session controls override the launch flags', async ($, on) => {
   const env = setup(on, {
     ...routed, SMART_ROUTER_NAME: 'task_v3', UCODE_SESSION_ENV_FILE: '/session/env.json',
@@ -83,7 +129,7 @@ test('session controls override the launch flags', async ($, on) => {
   });
   let enabled = false;
   on('fs.read', () => ({ value: JSON.stringify({ ENABLE_SMART_ROUTING_SUBAGENT_ONLY: enabled ? '1' : '0' }) }));
-  const event = { turnId: 'parent', index: 0, model: 'parent-model', messageCount: 1 } as const;
+  const event = { turnId: 'parent', index: 0, model: 'system.ai.claude-opus-4-8', messageCount: 1 } as const;
   const chunk = { kind: 'text', index: 0, text: 'Answer' } as const;
   const result = { turnId: event.turnId, index: event.index, answer: chunk.text, toolUses: [], stopReason: 'end_turn', usage: null } as const;
   on('turn.step', async function* () { yield chunk; return result; });
@@ -159,7 +205,7 @@ test('Cowork toggles freeze the current turn and each launched child independent
     return {turnId: e.turnId, index: e.index, answer: 'Done', toolUses: [], stopReason: 'end_turn', usage: null};
   });
   const step = async (turnId: string, agentId?: string) => {
-    const stream = $.turn.step({turnId, agentId, index: 0, model: 'parent', messageCount: 1});
+    const stream = $.turn.step({turnId, agentId, index: 0, model: 'system.ai.claude-opus-4-8', messageCount: 1});
     await stream.next();
   };
   const spawn = async (name: string, resume?: string) => $.agent.spawn({tool_use_id: name, name, resume,
@@ -206,7 +252,7 @@ test('invalid Cowork controls disable attribution until repaired', async ($, on)
     '{"ENABLE_SMART_ROUTING_SUBAGENT_ONLY":"1"}'];
   for (const [index, value] of cases.entries()) {
     contents = value;
-    const stream = $.turn.step({turnId: `turn-${index}`, index: 0, model: 'parent', messageCount: 1});
+    const stream = $.turn.step({turnId: `turn-${index}`, index: 0, model: 'system.ai.claude-opus-4-8', messageCount: 1});
     await stream.next();
     expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({caller_field: 'keep',
       [RECIPE_FIELD]: index === cases.length - 1 ? 'task_v3' : 'DISABLED'});
@@ -326,7 +372,7 @@ test('unchanged entrypoint tags are not rewritten on later turns', async ($, on)
 
   await $.session.start(start);
   for (let i = 0; i < 2; i++) {
-    const stream = $.turn.step({ turnId: 'parent', index: i, model: 'parent-model', messageCount: 1 });
+    const stream = $.turn.step({ turnId: 'parent', index: i, model: 'system.ai.claude-opus-4-8', messageCount: 1 });
     await stream.next();
   }
   expect(writes).toBe(0);
@@ -393,6 +439,8 @@ test('header access failures do not block the recipe or event forwarding', async
     ...routed, ANTHROPIC_CUSTOM_HEADERS: original, CLAUDE_CODE_EXTRA_BODY: body,
   };
   let failedOperation: 'get' | 'set' = 'get';
+  on('session.model', () => ({ value: 'system.ai.claude-opus-4-8' }));
+  on('settings.read', () => ({ value: {} }));
   on('session.version', () => ({ value: { version: '2.1.325' } }));
   on('env.get', ($, e) => {
     if (e.name === 'ANTHROPIC_CUSTOM_HEADERS' && failedOperation === 'get') throw new Error('header read failed');
@@ -404,7 +452,7 @@ test('header access failures do not block the recipe or event forwarding', async
     return { value: undefined };
   });
   on('session.start', ($, e) => ({ cwd: e.cwd }));
-  const event = { turnId: 'parent', index: 0, model: 'parent-model', messageCount: 1 } as const;
+  const event = { turnId: 'parent', index: 0, model: 'system.ai.claude-opus-4-8', messageCount: 1 } as const;
   const chunk = { kind: 'text', index: 0, text: 'Answer' } as const;
   const result = { turnId: event.turnId, index: event.index, answer: chunk.text, toolUses: [], stopReason: 'end_turn', usage: null } as const;
   on('turn.step', async function* () { yield chunk; return result; });
@@ -426,7 +474,7 @@ test('header access failures do not block the recipe or event forwarding', async
 test('repeated turns restore one entrypoint and preserve launch headers in both modes', async ($, on) => {
   const original = `X-Team: eng\nUser-Agent: ${UG_AGENT}\nX-Launch: kept`;
   const env = setup(on, { ANTHROPIC_CUSTOM_HEADERS: original });
-  const event = { turnId: 'parent', index: 1, model: 'parent-model', messageCount: 3 };
+  const event = { turnId: 'parent', index: 1, model: 'system.ai.claude-opus-4-8', messageCount: 3 };
   on('turn.step', async function* () {
     return { turnId: event.turnId, index: event.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as const;
   });

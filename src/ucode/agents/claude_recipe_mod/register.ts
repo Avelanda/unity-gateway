@@ -10,7 +10,7 @@ import { isRoutingEnabled } from './routing-state.ts';
 // beside ug-headers as the organization's mod and lists it with it in the managed prepend tier.
 // A `/smart-router` toggle lands in the environment during its command, and this mod re-reads
 // the flags on every turn step, so the next request carries it whatever the order of the mods.
-// Only the recipe and `default_model` body fields are managed, and neither is ever removed.
+// Only the recipe and `default_model` body fields are managed; legacy routes omit the recipe.
 // The mod also tags Claude's entrypoint for published configurations.
 
 // Preserve Claude's entrypoint for gateway interaction-mode parsing.
@@ -89,15 +89,19 @@ async function apply(
   $: EngineInterface,
   flags?: Record<string, unknown> | null,
   recordDisabledRecipe = false,
+  model?: string,
 ): Promise<void> {
   if (flags === undefined) flags = await routingFlags($);
   const rawDefaultModel = await $.env.get('UG_CLAUDE_DEFAULT_MODEL');
   const defaultModel = typeof rawDefaultModel === 'string' ? rawDefaultModel.trim() : '';
-  // A ug launch carries routing flags or its default-model marker; neither means the
-  // session is not ug's, and its body is left alone. The marker is inherited by a plain
-  // claude subprocess of a ug session, which counts as part of that session.
   if (flags === null && !defaultModel) return;
   const current = await $.env.get('CLAUDE_CODE_EXTRA_BODY');
+  const selected = model ?? await $.session.model();
+  const settings = await $.settings.read();
+  const headers = await $.env.get('ANTHROPIC_CUSTOM_HEADERS').catch(() => undefined);
+  const provider = /^\s*databricks-model-provider-service\s*:\s*([^\r\n]+)$/im.exec(headers ?? '')?.[1].trim();
+  const parts = (provider || settings.modelOverrides?.[selected] || selected).split('.', 3);
+  const legacy = parts.length < 3 || parts.some(part => !part);
   let body: Record<string, unknown>;
   try {
     const parsed: unknown = current ? JSON.parse(current) : {};
@@ -110,14 +114,14 @@ async function apply(
   // there, and a body ug never routed gains none. `flags !== null` is checked directly so
   // strict TypeScript narrows `flags` past its reassignment above.
   let recipe: string | undefined;
-  if (flags !== null && isRoutingEnabled(flags)) {
+  if (!legacy && flags !== null && isRoutingEnabled(flags)) {
     const configured = await $.env.get('SMART_ROUTER_NAME');
     recipe = typeof configured === 'string' && configured.trim() ? configured : DEFAULT_RECIPE;
-  } else if (flags !== null && recordDisabledRecipe) {
+  } else if (!legacy && flags !== null && recordDisabledRecipe) {
     // Explicit task controls record off even when a settings reload dropped the recipe field;
     // a session carrying only the marker never routed, so nothing is recorded for it.
     recipe = DISABLED_RECIPE;
-  } else if (flags !== null && RECIPE_FIELD in body) {
+  } else if (!legacy && flags !== null && RECIPE_FIELD in body) {
     recipe = DISABLED_RECIPE;
   }
   // An empty marker sets nothing, so a caller's `default_model` stays.
@@ -125,8 +129,10 @@ async function apply(
   if (recipe !== undefined && body[RECIPE_FIELD] !== recipe) fields[RECIPE_FIELD] = recipe;
   if (defaultModel && body[DEFAULT_MODEL_FIELD] !== defaultModel) fields[DEFAULT_MODEL_FIELD] = defaultModel;
   // Nothing added or removed leaves the caller's body byte-identical.
-  if (Object.keys(fields).length === 0) return;
-  const merged = mergeExtraBody(current, fields);
+  const removeRecipe = legacy && RECIPE_FIELD in body;
+  if (Object.keys(fields).length === 0 && !removeRecipe) return;
+  if (removeRecipe) delete body[RECIPE_FIELD];
+  const merged = mergeExtraBody(removeRecipe ? JSON.stringify(body) : current, fields);
   if (merged !== current) await $.env.set('CLAUDE_CODE_EXTRA_BODY', merged);
 }
 
@@ -192,9 +198,9 @@ export function register(on: On): void {
       }
       if (flags) states.set(key, flags);
       if (!e.agentId && states.size > 128) states.delete(states.keys().next().value!);
-      await apply($, flags ?? null, true);
+      await apply($, flags ?? null, true, e.model);
     } else {
-      await apply($);
+      await apply($, undefined, false, e.model);
     }
     return yield* next(e);
   });
