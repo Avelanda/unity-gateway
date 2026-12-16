@@ -135,6 +135,7 @@ from ucode.os_compatibility.file_lock_cross_os import (
     acquire_exclusive_file_lock,
     release_file_lock,
 )
+from ucode.smart_routing import pricing
 from ucode.smart_routing import v2 as smart_routing_v2
 from ucode.smart_routing.claude_hooks import (
     FIRST_PROMPT_SOCKET_ENV,
@@ -159,6 +160,7 @@ from ucode.workspace import (
     SELECTOR_HEADER_NAMES,
     WORKSPACE_ID_ENV_VAR,
     mcp_entry_matches_workspace,
+    state_workspace_key,
     workspace_headers,
     workspace_id_args,
 )
@@ -2276,34 +2278,45 @@ def write_tool_config(
     )
     managed_persisted = _reconcile_managed_settings(
         state,
-        lambda base: _allow_ug_mcp_servers(
-            apply_settings_passthrough(
-                _compose(
-                    base,
-                    enforce_model_default_hierarchy=(
-                        source_scoped_defaults
-                        or (provider is None and parent_schema is None and family_defaults is None)
+        lambda base: _with_gateway_model_pricing(
+            _allow_ug_mcp_servers(
+                apply_settings_passthrough(
+                    _compose(
+                        base,
+                        enforce_model_default_hierarchy=(
+                            source_scoped_defaults
+                            or (
+                                provider is None
+                                and parent_schema is None
+                                and family_defaults is None
+                            )
+                        ),
+                        managed_settings_snapshots=managed_snapshots,
                     ),
-                    managed_settings_snapshots=managed_snapshots,
+                    passthrough,
+                    previous_leaves=previous_leaves,
+                    snapshots=managed_snapshots,
+                    is_shared_list=_is_shared_claude_list,
+                    # The overlay owns these paths this run, so withdrawing a stale admin leaf
+                    # must not delete the value ug just rendered (e.g. its picker re-owning a key).
+                    owned_paths=managed_keys,
                 ),
-                passthrough,
-                previous_leaves=previous_leaves,
-                snapshots=managed_snapshots,
-                is_shared_list=_is_shared_claude_list,
-                # The overlay owns these paths this run, so withdrawing a stale admin leaf must
-                # not delete the value ug just rendered (e.g. its picker re-owning a key).
-                owned_paths=managed_keys,
+                passthrough.items_at([CLAUDE_ALLOWED_MCP_SERVERS_KEY])
+                if [CLAUDE_ALLOWED_MCP_SERVERS_KEY] in passthrough.paths
+                else None,
+                _ug_registered_mcp_names(
+                    state,
+                    base.get(MANAGED_MCP_SETTINGS_KEY),
+                    # Under --global, keep allowing a web_search server an earlier run
+                    # registered.
+                    web_search=bool(web_search_model and not external_search)
+                    or (machine_wide_only() and bool(state.get(WEB_SEARCH_MCP_STATE_KEY))),
+                ),
             ),
-            passthrough.items_at([CLAUDE_ALLOWED_MCP_SERVERS_KEY])
-            if [CLAUDE_ALLOWED_MCP_SERVERS_KEY] in passthrough.paths
-            else None,
-            _ug_registered_mcp_names(
-                state,
-                base.get(MANAGED_MCP_SETTINGS_KEY),
-                # Under --global, keep allowing a web_search server an earlier run registered.
-                web_search=bool(web_search_model and not external_search)
-                or (machine_wide_only() and bool(state.get(WEB_SEARCH_MCP_STATE_KEY))),
-            ),
+            base,
+            state,
+            managed_snapshots,
+            enabled=_gateway_prices_enabled(managed_manifest),
         ),
         [
             *managed_file_keys,
@@ -2846,6 +2859,106 @@ def _warn_unrecorded_allow_list(merged: dict, snapshots: ManagedFileSnapshots) -
             f"{', '.join(keys)}, possibly from an earlier ug version. If you didn't expect a model "
             "allow-list, run `ug revert` or ask your administrator to remove it."
         )
+
+
+# Claude Code reads `modelPricing` only from the managed file, as USD per million tokens with
+# every one of input/output/cacheRead/cacheWrite present; it drops a malformed row.
+_CLAUDE_PRICED_MODEL_ENV_KEYS = (
+    "ANTHROPIC_MODEL",
+    *CLAUDE_DEFAULT_MODEL_ENV_KEYS.values(),
+)
+
+
+def _gateway_prices_enabled(managed_manifest: dict | None) -> bool:
+    """Whether smart routing prices Claude usage, so the cached rates are meaningful."""
+    managed = (((managed_manifest or {}).get("enabled_agents") or {}).get(AGENT_CLAUDE) or {}).get(
+        "smart_routing_enabled"
+    ) is True
+    env = with_default_version() if managed and not version_chosen() else None
+    return smart_routing_v2.smart_routing_enabled(env, default=False, agent=AGENT_CLAUDE)
+
+
+def _model_pricing_rows(state: dict, settings: dict) -> dict[str, dict[str, float]]:
+    """``modelPricing`` rows from the cached smart-routing rates, keyed by the exact model ids
+    Claude Code sends. A model without every rate is skipped: Claude Code drops partial rows, so
+    a missing rate must not become an invented one. ``cacheWrite`` is the 5-minute cache-creation
+    rate (this build's minimum Claude version has no separate 1-hour field)."""
+    workspace = state_workspace_key(state) or state["workspace"]
+    prices = (
+        pricing.read_price_cache(
+            pricing.price_cache_path(smart_routing_v2.APP_DIR / "price-cache", workspace)
+        )
+        or {}
+    )
+    if not prices:
+        return {}
+    env = settings.get("env")
+    env = env if isinstance(env, dict) else {}
+    models = {
+        model
+        for key in _CLAUDE_PRICED_MODEL_ENV_KEYS
+        if isinstance(model := env.get(key), str) and model
+    }
+    models.update(
+        model
+        for model in (state.get("claude_models") or {}).values()
+        if isinstance(model, str) and model
+    )
+    picker = settings.get("modelPicker")
+    options = picker.get("options") if isinstance(picker, dict) else None
+    for option in options if isinstance(options, list) else []:
+        if isinstance(option, dict) and isinstance(option.get("model"), str):
+            models.add(option["model"])
+    rows: dict[str, dict[str, float]] = {}
+    for model in sorted(models):
+        price = prices.get(pricing.model_key(model))
+        if price is None:
+            continue
+        if (
+            price.input is None
+            or price.output is None
+            or price.cache_read is None
+            or price.cache_write_5m is None
+        ):
+            continue
+        rates = (price.input, price.output, price.cache_read, price.cache_write_5m)
+        if any(not 0 <= rate <= 10000 for rate in rates):
+            continue
+        rows[model] = {
+            "input": float(price.input),
+            "output": float(price.output),
+            "cacheRead": float(price.cache_read),
+            "cacheWrite": float(price.cache_write_5m),
+        }
+    return rows
+
+
+def _with_gateway_model_pricing(
+    desired: dict,
+    base: dict,
+    state: dict,
+    snapshots: ManagedFileSnapshots | None,
+    *,
+    enabled: bool,
+) -> dict:
+    """Add Claude Code's managed-only ``modelPricing`` from the cached smart-routing rates.
+
+    An administrator's value wins: a ``modelPricing`` ucode cannot prove it wrote last is left
+    as is. Prices come from the cache as `ug configure` finds it — the savings refresh
+    repopulates it in the background, so new rates reach the file on the next configure. An
+    empty cache (or routing off) writes no key and clears one ucode itself wrote.
+    """
+    existing = base.get("modelPricing")
+    if existing is not None:
+        last_applied = snapshots.last_applied_by_ug if snapshots is not None else None
+        if not isinstance(last_applied, dict) or existing != last_applied.get("modelPricing"):
+            return desired
+    rows = _model_pricing_rows(state, desired) if enabled else {}
+    if rows:
+        desired["modelPricing"] = {"overrides": rows}
+    else:
+        desired.pop("modelPricing", None)
+    return desired
 
 
 def _reconcile_managed_settings(

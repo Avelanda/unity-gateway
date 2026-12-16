@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 from contextlib import nullcontext
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, Mock
@@ -29,7 +30,7 @@ from ucode.agents import LaunchOptions, claude
 from ucode.databricks import RelayLookup
 from ucode.managed_config import normalize_managed_config
 from ucode.managed_resolve import resolve_state
-from ucode.smart_routing import claude_routing, v2
+from ucode.smart_routing import claude_routing, pricing, v2
 from ucode.state import (
     CLAUDE_RELAYED_FOR_MODEL_SERVICES_KEY,
     MANAGED_OVERLAY_KEY,
@@ -4067,6 +4068,215 @@ class TestWriteToolConfigManagedSettings:
         assert "allowManagedMcpServersOnly" not in managed
         assert managed["cleanupPeriodDays"] == 30
         assert recorded == [[]]
+
+
+class TestModelPricingManagedSetting:
+    """`modelPricing` rows come from the cached smart-routing prices; an admin's value wins."""
+
+    def _configure(
+        self,
+        monkeypatch,
+        root,
+        *,
+        claude_models,
+        routing=False,
+        cache=None,
+        existing=None,
+        last_applied=None,
+    ):
+        """Run one `write_tool_config` against a fake managed file; return the written document."""
+        private_writes: list = []
+        managed_writes: list = []
+        monkeypatch.setattr(claude, "backup_existing_file", lambda *a, **kw: True)
+        monkeypatch.setattr(claude, "read_json_safe", lambda path: {})
+        monkeypatch.setattr(
+            claude, "write_json_file", lambda path, payload: private_writes.append((path, payload))
+        )
+        monkeypatch.setattr(claude, "save_state", lambda state: None)
+        monkeypatch.setattr(claude, "_register_web_search_mcp", lambda *a, **kw: True)
+        monkeypatch.setattr(claude, "managed_writes_allowed", lambda: True)
+        monkeypatch.setattr(
+            claude,
+            "managed_file_snapshots",
+            lambda tool, parser: managed_files.ManagedFileSnapshots(None, last_applied),
+        )
+        monkeypatch.setattr(claude, "_managed_settings_path", lambda: FAKE_MANAGED_PATH)
+
+        def fake_read(path):
+            if str(path) == str(FAKE_MANAGED_PATH) and existing is not None:
+                return json.dumps(existing)
+            return None
+
+        monkeypatch.setattr(claude, "read_managed_file", fake_read)
+        monkeypatch.setattr(managed_files, "read_managed_file", fake_read)
+        monkeypatch.setattr(claude, "mark_managed_file_verified", lambda *a, **kw: None)
+
+        def fake_write_managed(path, text, **kwargs):
+            managed_writes.append((str(path), text))
+            return "written"
+
+        monkeypatch.setattr(claude, "reconcile_managed_file", fake_write_managed)
+        if routing:
+            monkeypatch.setenv("ENABLE_SMART_ROUTING_V2", "1")
+        monkeypatch.setattr(v2, "APP_DIR", root / "app")
+        state = {"workspace": WS, "codex_models": [], "claude_models": claude_models}
+        if cache:
+            pricing.write_price_cache(
+                pricing.price_cache_path(
+                    root / "app" / "price-cache", claude.state_workspace_key(state)
+                ),
+                cache,
+            )
+        claude.write_tool_config(
+            state, next(iter(claude_models.values()), "databricks-claude-sonnet-4")
+        )
+        return json.loads(managed_writes[0][1])
+
+    def test_cached_prices_fill_model_pricing(self, tmp_path, monkeypatch):
+        # The custom service is priced from its own query rate (an external destination),
+        # which only the endpoint-rates query endpoint can report.
+        cache = {
+            "claude-opus-4-8": pricing.ModelPrice(
+                input=Decimal(10),
+                output=Decimal(20),
+                cache_read=Decimal(5),
+                cache_write_5m=Decimal("12.5"),
+            ),
+            "team.models.external": pricing.ModelPrice(
+                input=Decimal(3),
+                output=Decimal(6),
+                cache_read=Decimal("0.3"),
+                cache_write_5m=Decimal("1.5"),
+            ),
+        }
+        managed = self._configure(
+            monkeypatch,
+            tmp_path / "priced",
+            routing=True,
+            claude_models={"opus": "system.ai.claude-opus-4-8", "sonnet": "team.models.external"},
+            cache=cache,
+        )
+        # The opus default travels with its [1m] context-window selector, so that exact id
+        # gets its own row too; keys are exact, never globs.
+        assert managed["modelPricing"] == {
+            "overrides": {
+                "system.ai.claude-opus-4-8": {
+                    "input": 10.0,
+                    "output": 20.0,
+                    "cacheRead": 5.0,
+                    "cacheWrite": 12.5,
+                },
+                "system.ai.claude-opus-4-8[1m]": {
+                    "input": 10.0,
+                    "output": 20.0,
+                    "cacheRead": 5.0,
+                    "cacheWrite": 12.5,
+                },
+                "team.models.external": {
+                    "input": 3.0,
+                    "output": 6.0,
+                    "cacheRead": 0.3,
+                    "cacheWrite": 1.5,
+                },
+            }
+        }
+
+    def test_admin_model_pricing_is_preserved(self, tmp_path, monkeypatch):
+        admin_pricing = {"multiplier": 2, "overrides": {"my-model": {"input": 1}}}
+        managed = self._configure(
+            monkeypatch,
+            tmp_path / "admin",
+            routing=True,
+            claude_models={"opus": "system.ai.claude-opus-4-8"},
+            cache={
+                "claude-opus-4-8": pricing.ModelPrice(
+                    input=Decimal(10),
+                    output=Decimal(20),
+                    cache_read=Decimal(5),
+                    cache_write_5m=Decimal("12.5"),
+                )
+            },
+            existing={"modelPricing": admin_pricing},
+        )
+        assert managed["modelPricing"] == admin_pricing
+
+    def test_models_without_complete_prices_get_no_row(self, tmp_path, monkeypatch):
+        managed = self._configure(
+            monkeypatch,
+            tmp_path / "partial",
+            routing=True,
+            claude_models={
+                "opus": "system.ai.claude-opus-4-8",
+                "haiku": "system.ai.claude-haiku-4-5",
+                "sonnet": "system.ai.claude-sonnet-4-6",
+            },
+            cache={
+                "claude-opus-4-8": pricing.ModelPrice(
+                    input=Decimal(10),
+                    output=Decimal(20),
+                    cache_read=Decimal(5),
+                    cache_write_5m=Decimal("12.5"),
+                ),
+                # No cache rates: Claude Code drops a partial row, so none is written.
+                "claude-haiku-4-5": pricing.ModelPrice(input=Decimal(1), output=Decimal(2)),
+                # Not cached at all.
+            },
+        )
+        assert managed["modelPricing"] == {
+            "overrides": {
+                "system.ai.claude-opus-4-8": {
+                    "input": 10.0,
+                    "output": 20.0,
+                    "cacheRead": 5.0,
+                    "cacheWrite": 12.5,
+                },
+                "system.ai.claude-opus-4-8[1m]": {
+                    "input": 10.0,
+                    "output": 20.0,
+                    "cacheRead": 5.0,
+                    "cacheWrite": 12.5,
+                },
+            }
+        }
+
+    def test_routing_off_or_empty_cache_writes_no_model_pricing(self, tmp_path, monkeypatch):
+        cache = {
+            "claude-opus-4-8": pricing.ModelPrice(
+                input=Decimal(10),
+                output=Decimal(20),
+                cache_read=Decimal(5),
+                cache_write_5m=Decimal("12.5"),
+            )
+        }
+        models = {"opus": "system.ai.claude-opus-4-8"}
+        managed = self._configure(
+            monkeypatch, tmp_path / "off", routing=False, claude_models=models, cache=cache
+        )
+        assert "modelPricing" not in managed
+        managed = self._configure(
+            monkeypatch, tmp_path / "empty", routing=True, claude_models=models, cache=None
+        )
+        assert "modelPricing" not in managed
+
+    def test_routing_off_clears_a_model_pricing_ug_wrote(self, tmp_path, monkeypatch):
+        stale = {"overrides": {"system.ai.claude-opus-4-8": {"input": 1}}}
+        managed = self._configure(
+            monkeypatch,
+            tmp_path / "cleared",
+            routing=False,
+            claude_models={"opus": "system.ai.claude-opus-4-8"},
+            cache={
+                "claude-opus-4-8": pricing.ModelPrice(
+                    input=Decimal(10),
+                    output=Decimal(20),
+                    cache_read=Decimal(5),
+                    cache_write_5m=Decimal("12.5"),
+                )
+            },
+            existing={"modelPricing": stale},
+            last_applied={"modelPricing": stale},
+        )
+        assert "modelPricing" not in managed
 
 
 class TestAddClaudeMcpServer:

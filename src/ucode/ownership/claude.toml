@@ -162,6 +162,12 @@ feature = "models"
 note = "Use `models`. Unity Gateway writes it when `models.sources` or `models.model_services` lists the models."
 
 [[managed_settings]]
+path = "modelPricing"
+class = "conditionally_reserved"
+feature = "smart_routing"
+note = "While smart routing runs, `ug configure` fills it with the gateway's cached per-model rates (USD per million tokens) so Claude Code's cost display shows gateway prices. A value you set yourself is kept wherever Unity Gateway cannot prove it wrote the current one; run `ug configure` again after the rates change to refresh them."
+
+[[managed_settings]]
 path = "env.CLAUDE_CODE_ENABLE_TELEMETRY"
 class = "conditionally_reserved"
 feature = "tracing"

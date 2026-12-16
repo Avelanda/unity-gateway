@@ -210,6 +210,7 @@ Check the tables for the `ug` version that your fleet runs.
 | `env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` | Reserved |  | No |  | `ug claude` sets it per launch when the developer opts in. |
 | `env.ANTHROPIC_MODEL` | Reserved while a feature is on | `smart_routing` | No |  | `ug claude` sets it per launch while smart routing is on. |
 | `modelPicker` | Reserved while a feature is on | `models` | Yes |  | Use `models`. Unity Gateway writes it when `models.sources` or `models.model_services` lists the models. |
+| `modelPricing` | Reserved while a feature is on | `smart_routing` | Yes |  | While smart routing runs, `ug configure` fills it with the gateway's cached per-model rates (USD per million tokens) so Claude Code's cost display shows gateway prices. A value you set yourself is kept wherever Unity Gateway cannot prove it wrote the current one; run `ug configure` again after the rates change to refresh them. |
 | `env.CLAUDE_CODE_ENABLE_TELEMETRY` | Reserved while a feature is on | `tracing` | Yes |  | Unity Gateway tracing and your own OTEL export can't run together. |
 | `env.CLAUDE_CODE_ENHANCED_TELEMETRY_BETA` | Reserved while a feature is on | `tracing` | Yes |  | Unity Gateway tracing and your own OTEL export can't run together. |
 | `env.OTEL_TRACES_EXPORTER` | Reserved while a feature is on | `tracing` | Yes |  | Unity Gateway tracing and your own OTEL export can't run together. |
