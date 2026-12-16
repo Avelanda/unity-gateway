@@ -170,7 +170,12 @@ def render_usage_report(report: dict[str, object]) -> str:
 
     usage, segment = _object(report.get("usage")), _object(report.get("savings"))
     if not usage or not segment:
-        return USAGE_UNAVAILABLE
+        reason = report.get("reason")
+        return (
+            f"{USAGE_UNAVAILABLE}\nDebug: {reason}"
+            if isinstance(reason, str)
+            else USAGE_UNAVAILABLE
+        )
     stream = StringIO()
     console = Console(file=stream, width=80, color_system=None)
     console.print("Smart Routing usage")
