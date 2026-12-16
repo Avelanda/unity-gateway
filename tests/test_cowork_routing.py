@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import sys
+import time
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -396,7 +397,7 @@ def test_hook_routes_preserves_assignment_and_records_model(configured, selected
     assert body["route_options"] == [
         {"model": model, "harness": "claude"} for model in (HAIKU, SONNET)
     ]
-    assert options["timeout"] == cowork_routing.ROUTE_TIMEOUT_SECONDS
+    assert 0 < options["timeout"] <= cowork_routing.ROUTE_TIMEOUT_SECONDS
     assert request.get_header("X-claude-code-session-id") == "session"
     records = session_log.read_decisions("cowork", "session")
     assert len(records) == 1
@@ -408,7 +409,7 @@ def test_hook_routes_preserves_assignment_and_records_model(configured, selected
     assert {key: traces[0][key] for key in payload["display"]} == payload["display"]
 
 
-def test_routes_when_classifier_takes_longer_than_ten_seconds(configured):
+def test_classifier_slower_than_spawn_budget_falls_back_within_ten_seconds(configured):
     release_response = Event()
 
     # Only the external classifier is replaced; use a real delayed HTTP response.
@@ -441,35 +442,28 @@ def test_routes_when_classifier_takes_longer_than_ten_seconds(configured):
             saved["workspace"] = recorder.url
             state.save_state(saved)
             payload = spawn()
+            started = time.monotonic()
             output = cowork_routing.hook_output(payload, configured)
+            elapsed = time.monotonic() - started
             requests = recorder.requests_after(0)
             assert requests
             for request in requests:
-                response = recorder.response_for(request)
                 assert request.path.endswith("/routes:select")
                 assert request.payload["task"]["prompt"] == payload["tool_input"]["prompt"]
                 assert {option["model"] for option in request.payload["route_options"]} == {
                     HAIKU,
                     SONNET,
                 }
-                assert response.status_code == 200
-                assert (
-                    response.payload["route_selection"][0]["route_option"]["model"]
-                    == output["model"]
-                )
     finally:
         release_response.set()
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
-    assert output["model"] == SONNET
-    decision = session_log.read_decisions("cowork", "session")[0]
-    assert decision["selected_model"] == SONNET
-    assert decision["tool_use_id"] == payload["tool_use_id"]
-    assert (
-        decision["prompt"]["sha256"]
-        == hashlib.sha256(requests[0].payload["task"]["prompt"].encode()).hexdigest()
-    )
+    # The spawn waits for the classifier only within its budget, then keeps its own model.
+    assert elapsed < cowork_routing.ROUTE_TIMEOUT_SECONDS + 0.5, elapsed
+    assert "model" not in output
+    assert "timed out" in output["systemMessage"]
+    assert not session_log.read_decisions("cowork", "session")
 
 
 @pytest.mark.parametrize("agent_type", ["Explore", "Plan", "foreign:custom"])

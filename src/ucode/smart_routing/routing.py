@@ -16,11 +16,13 @@ import math
 import os
 import re
 import textwrap
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterable, Mapping
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,10 @@ ROUTING_PATH = "/ai-gateway/routing/v1/routes:select"
 VALIDATION_PATH = "/ai-gateway/routing/v1/routes:validate"
 MAX_ROUTE_OPTIONS = 128
 REQUEST_TIMEOUT_S = 30.0
+# One spawn's whole routing wait: auth, attachment context and selection share it. A route that
+# misses it falls back as a failed selection does.
+SPAWN_ROUTE_BUDGET_S = 10.0
+SPAWN_ROUTE_TIMED_OUT_REASON = "router request timed out"
 # Effort levels the router may ask the client to apply. Anything else — including the
 # "provider_default" sentinel the server sends when a policy sets no effort — leaves the
 # spawn or turn on its own effort.
@@ -945,14 +951,50 @@ def explicit_spawn_model(value: Any) -> str | None:
     return model
 
 
+def run_within[T](deadline: float, fn: Callable[[], T]) -> T | None:
+    """Return ``fn()`` only if it finishes before ``deadline``; otherwise None.
+
+    ``fn`` runs on a daemon thread, so a dependency that ignores its own timeout
+    still releases the caller on time. A late result is dropped, never returned, and
+    an exception from a thread that finished in time is re-raised to the caller.
+    """
+    if deadline <= time.monotonic():
+        return None
+    done = threading.Event()
+    result: list[T] = []
+    errors: list[BaseException] = []
+    context = copy_context()
+
+    def run() -> None:
+        try:
+            result.append(context.run(fn))
+        except Exception as error:  # re-raised on the caller's thread below
+            errors.append(error)
+        finally:
+            done.set()
+
+    threading.Thread(target=run, daemon=True, name="smart-router-budget").start()
+    if not done.wait(max(0.0, deadline - time.monotonic())) or time.monotonic() >= deadline:
+        return None
+    if errors:
+        raise errors[0]
+    return result[0] if result else None
+
+
 def resolve_spawn_route(
     payload: dict[str, Any],
     *,
     is_spawn_agent: Callable[[Any], bool],
     decision_fn: Callable[[str], tuple[RoutingDecision | None, str | None]],
     model_id_mapper: Callable[[str], str],
+    deadline: float | None = None,
 ) -> SpawnRoute | None:
-    """Resolve one subagent-spawn payload to a routed model."""
+    """Resolve one subagent-spawn payload to a routed model.
+
+    ``deadline`` is the spawn's absolute routing deadline. Selection runs inside it, and a
+    pick that arrives after it is never applied: the spawn gets the same fallback as a
+    failed selection.
+    """
     if not is_spawn_agent(payload.get("tool_name")):
         return None
     tool_input = payload.get("tool_input")
@@ -972,7 +1014,13 @@ def resolve_spawn_route(
         )
         return None
     with metrics.subagent_routing():
-        decision, reason = decision_fn(task)
+        if deadline is None:
+            decision, reason = decision_fn(task)
+        else:
+            bounded = run_within(deadline, lambda: decision_fn(task))
+            decision, reason = (
+                bounded if bounded is not None else (None, SPAWN_ROUTE_TIMED_OUT_REASON)
+            )
     if decision is None:
         logging.getLogger(__name__).debug(
             "Smart Router could not route subagent: %s", reason or "no routing decision"
@@ -1017,6 +1065,7 @@ def route_spawn_tool(
     model_id_mapper: Callable[[str], str],
     notice_config: SubagentNoticeConfig,
     record_decision: Callable[[dict[str, Any], str, RoutingDecision, str], None] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any] | None:
     """Route one subagent-spawn call, omitting the notice when the config hides it."""
     route = resolve_spawn_route(
@@ -1024,6 +1073,7 @@ def route_spawn_tool(
         is_spawn_agent=is_spawn_agent,
         decision_fn=decision_fn,
         model_id_mapper=model_id_mapper,
+        deadline=deadline,
     )
     if route is None:
         return None

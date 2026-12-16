@@ -134,12 +134,23 @@ function hasLegacyRoutingHook(settings: unknown, tool: string): boolean {
   })
 }
 
-async function legacyHookMayBeRegistered($: any, tool: string): Promise<boolean> {
+// One spawn's routing wait, shared by the root wait, the settings read and the router
+// process. It matches the hook's own SPAWN_ROUTE_BUDGET_S; the hook gives up at the same point.
+const SPAWN_ROUTE_BUDGET_MS = 10000
+
+// The budget left at ``start``, never below 1 ms, so a late wait still gets one tick.
+async function routeBudgetLeft($: any, start: number | undefined): Promise<number> {
+  const current = await now($)
+  if (start === undefined || current === undefined) return SPAWN_ROUTE_BUDGET_MS
+  return Math.max(1, SPAWN_ROUTE_BUDGET_MS - (current - start))
+}
+
+async function legacyHookMayBeRegistered($: any, tool: string, waitMs: number): Promise<boolean> {
   let timer: { cancel: () => void } | undefined
   try {
     if (typeof $.settings?.read !== 'function') return true
     const deadline = new Promise<undefined>((resolve) => {
-      timer = $.clock.after(5000, () => resolve(undefined))
+      timer = $.clock.after(waitMs, () => resolve(undefined))
     })
     const read = Promise.resolve().then(() => $.settings.read())
     const settings = await Promise.race([read, deadline])
@@ -591,6 +602,7 @@ async function routeCall($: any, e: any, retry: boolean): Promise<string | undef
   const command = options!.routeCommand as readonly string[]
   if (e.tool_use_id && (records.has(e.tool_use_id) || attempted.has(e.tool_use_id))) return
   if (!command.length || e.subagent_type === 'fork' || e.resume) return
+  const budgetStart = await now($)
   await routing.waitForRoot?.($)
   if (e.tool_use_id && (records.has(e.tool_use_id) || attempted.has(e.tool_use_id))) return
   const { tool, tool_use_id, agentId, ...input } = e
@@ -643,10 +655,10 @@ async function routeCall($: any, e: any, retry: boolean): Promise<string | undef
   try {
     const session_id = await $.session.id()
     sessionId = session_id
-    const legacyHookRegistered = await legacyHookMayBeRegistered($, tool)
+    const legacyHookRegistered = await legacyHookMayBeRegistered($, tool, await routeBudgetLeft($, budgetStart))
     const result = await $.process.run(command, {
       stdin: JSON.stringify({ session_id, agent_id: agentId, tool_use_id, tool_name: tool, tool_input: input, root_model: rootModel, _legacy_hook_registered: legacyHookRegistered, _brief_retry: retry }),
-      timeoutMs: 35000,
+      timeoutMs: await routeBudgetLeft($, budgetStart),
     })
     if (result.exitCode !== 0) throw new Error('Router command failed')
     // An empty response means routing is disabled or no model could be selected.

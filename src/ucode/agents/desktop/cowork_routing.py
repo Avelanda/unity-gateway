@@ -47,7 +47,7 @@ ORCHESTRATOR_NOTE = (
 CONFIG_FILENAME = "cowork-routing.json"
 HOOK_COMMAND = "cowork-router-hook"
 PLUGIN_NAME = "ug"
-ROUTE_TIMEOUT_SECONDS = routing.REQUEST_TIMEOUT_S
+ROUTE_TIMEOUT_SECONDS = routing.SPAWN_ROUTE_BUDGET_S
 HOOK_TIMEOUT_SECONDS = 60
 MAX_VALIDATION_SESSIONS = 128
 
@@ -397,10 +397,23 @@ def hook_output(payload: object, config: dict, controls_config: dict | None = No
         return {}
     if not config.get("models"):
         return {}
-    if config["use_pat"]:
-        ensure_pat_bearer(config["profile"])
-    token = get_databricks_token(config["workspace"], config["profile"])
-    if not _validated(config, payload, token, controls_config):
+
+    def authorize() -> tuple[str, bool]:
+        if config["use_pat"]:
+            ensure_pat_bearer(config["profile"])
+        token = get_databricks_token(config["workspace"], config["profile"])
+        return token, _validated(config, payload, token, controls_config)
+
+    if event == "SessionStart":
+        token, validated = authorize()
+    else:
+        # A spawn's auth and model validation share its routing budget with selection.
+        deadline = time.monotonic() + routing.SPAWN_ROUTE_BUDGET_S
+        checked = routing.run_within(deadline, authorize)
+        if checked is None:
+            return _selection_failure(routing.SPAWN_ROUTE_TIMED_OUT_REASON)
+        token, validated = checked
+    if not validated:
         return (
             {
                 "systemMessage": "Cowork Smart Routing could not validate this model list. Continuing with normal delegation."
@@ -437,8 +450,12 @@ def hook_output(payload: object, config: dict, controls_config: dict | None = No
         # session id is not known at spawn time, so the payload's session id is
         # the parent the child inherits items from. The resolver's time comes
         # out of the request timeout.
-        attachments, request_timeout = routing_payload_within(
-            ROUTE_TIMEOUT_SECONDS, task, None, payload.get("session_id"), agent=AGENT_CLAUDE
+        attachments, _ = routing_payload_within(
+            max(0.0, deadline - time.monotonic()),
+            task,
+            None,
+            payload.get("session_id"),
+            agent=AGENT_CLAUDE,
         )
         decision, selection_error = routing.select_route(
             config["workspace"],
@@ -447,7 +464,7 @@ def hook_output(payload: object, config: dict, controls_config: dict | None = No
             routing.route_options_for(config["models"], "claude"),
             router_name=config["router_name"],
             provider=_provider(config),
-            timeout=request_timeout,
+            timeout=deadline - time.monotonic(),
             attribution_headers=attribution,
             # Cowork hook payloads carry the same session transcript_path as Claude Code.
             policy_version=policy_version,
@@ -463,11 +480,16 @@ def hook_output(payload: object, config: dict, controls_config: dict | None = No
         is_spawn_agent=claude_routing.is_spawn_agent_tool,
         decision_fn=select_child_route,
         model_id_mapper=lambda model: model,
+        deadline=deadline,
     )
     if not _enabled(controls_config, payload):
         return {}
     if route is None:
-        return _selection_failure(selection_error)
+        # A selection still running at the deadline never set its error; that is a timeout.
+        timed_out = selection_error is None and time.monotonic() >= deadline
+        return _selection_failure(
+            routing.SPAWN_ROUTE_TIMED_OUT_REASON if timed_out else selection_error
+        )
     if route.decision.reasoning_effort is not None:
         # Cowork rewrites only the spawn model, never the effort, so the record
         # must not claim one the child never ran with.

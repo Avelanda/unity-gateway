@@ -25,6 +25,7 @@ from ucode import custom_oauth, metrics, tls
 from ucode.constants import AGENT_CLAUDE
 from ucode.databricks import ensure_pat_bearer
 from ucode.os_compatibility import subprocess_cross_os
+from ucode.smart_routing.routing import run_within
 from ucode.state import load_full_state
 from ucode.workspace import pin, workspace_id_args
 from ucode.workspace_key import workspace_key

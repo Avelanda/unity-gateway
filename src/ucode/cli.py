@@ -231,6 +231,7 @@ from ucode.skills_list import configured_skill_counts_by_agent, list_configured_
 from ucode.skills_state import records_for_scope
 from ucode.smart_routing import codex_first_prompt_util
 from ucode.smart_routing import config as smart_routing_config
+from ucode.smart_routing import routing as smart_routing_routing
 from ucode.smart_routing import v2 as smart_routing_v2
 from ucode.smart_routing.claude_hooks import (
     FIRST_PROMPT_SOCKET_ENV,
@@ -3837,8 +3838,21 @@ def _oauth_token_is_fresh(token: str, buffer_seconds: float = 120) -> bool:
     return time.time() < expires_at - buffer_seconds
 
 
-def _router_hook_token(host: str, profile: str | None, use_pat: bool) -> str | None:
+def _router_hook_token(
+    host: str, profile: str | None, use_pat: bool, deadline: float | None = None
+) -> str | None:
     # The launch-time OAUTH_TOKEN is never refreshed, so a long session must not reuse it expired.
+    if deadline is not None:
+        # A spawn's refresh is killed in time to leave its routing deadline intact.
+        from ucode.smart_routing import prompt_route
+
+        return prompt_route._router_hook_token(
+            host,
+            profile,
+            use_pat,
+            deadline - prompt_route.KILL_RESERVE_S,
+            allow_short_refresh=True,
+        )
     if use_pat and not ensure_pat_bearer(profile):
         return None
     token = os.environ.get("DATABRICKS_BEARER", "").strip()
@@ -3866,6 +3880,7 @@ def codex_router_hook_cmd(
     workspace_id: Annotated[str | None, typer.Option("--workspace-id", hidden=True)] = None,
 ) -> None:
     """Run a Codex smart-routing lifecycle hook."""
+    deadline = time.monotonic() + smart_routing_routing.SPAWN_ROUTE_BUDGET_S
     if host and workspace_id:
         pin(host, workspace_id)
     import json
@@ -3928,7 +3943,9 @@ def codex_router_hook_cmd(
     if enabled:
         if not host:
             return
-        token = _router_hook_token(host, profile, use_pat)
+        token = smart_routing_routing.run_within(
+            deadline, lambda: _router_hook_token(host, profile, use_pat, deadline)
+        )
         if token:
             output = route_pre_tool_use(
                 payload,
@@ -3937,6 +3954,7 @@ def codex_router_hook_cmd(
                 available_models=model or [],
                 audit_decision=True,
                 show_notice=show_subagent_model,
+                deadline=deadline,
                 **({"provider": provider} if provider else {}),
             )
     record_spawn(payload, output, environment)
@@ -4099,6 +4117,7 @@ def claude_router_hook_cmd(
     workspace_id: Annotated[str | None, typer.Option("--workspace-id", hidden=True)] = None,
 ) -> None:
     """Run a Claude Code smart-routing lifecycle hook."""
+    deadline = time.monotonic() + smart_routing_routing.SPAWN_ROUTE_BUDGET_S
     if host and workspace_id:
         pin(host, workspace_id)
     import json
@@ -4177,7 +4196,13 @@ def claude_router_hook_cmd(
     if refusal is not None:
         sys.stdout.write(json.dumps(refusal))
         return
-    token = _router_hook_token(host, profile, use_pat)
+    token = (
+        _router_hook_token(host, profile, use_pat)
+        if event == ROUTE_VALIDATION_MOD_EVENT
+        else smart_routing_routing.run_within(
+            deadline, lambda: _router_hook_token(host, profile, use_pat, deadline)
+        )
+    )
     if not token:
         return
     if event == ROUTE_VALIDATION_MOD_EVENT:
@@ -4199,6 +4224,7 @@ def claude_router_hook_cmd(
         # Hooks persisted by earlier UG versions still call route-subagent and expect a
         # PreToolUse response; the mod's route-subagent-mod event takes the plain details.
         hook_output=event == "route-subagent",
+        deadline=deadline,
     )
     if output is not None:
         sys.stdout.write(json.dumps(output))

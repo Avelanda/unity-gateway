@@ -426,7 +426,7 @@ test('a lone call ignores extra updatedInput and keeps its decision under its ow
   on('session.id', () => ({ value: 'session-1' }));
   on('process.run', ($, e) => {
     expect(e.argv).toEqual(command);
-    expect(e.init.timeoutMs).toBe(35000);
+    expect(e.init.timeoutMs).toBe(10000);
     const payload = JSON.parse(e.init.stdin);
     expect(payload.session_id).toBe('session-1');
     expect(payload.tool_input).toEqual(originalInput);

@@ -154,12 +154,15 @@ def route_pre_tool_use(
     workspace: str,
     token: str,
     available_models: list[str],
-    timeout: float = REQUEST_TIMEOUT_S,
     audit_decision: bool = False,
     provider: str | None = None,
     show_notice: bool = True,
+    deadline: float | None = None,
 ) -> dict[str, Any] | None:
-    """Route one Codex ``spawn_agent`` call and rewrite its model."""
+    """Route one Codex ``spawn_agent`` call and rewrite its model. ``deadline`` is the
+    spawn's absolute routing deadline; the hook passes the one it started before auth."""
+    if deadline is None:
+        deadline = time.monotonic() + routing.SPAWN_ROUTE_BUDGET_S
     record = None
     decline: str | None = None
     attribution = routing.attribution_headers(
@@ -223,15 +226,19 @@ def route_pre_tool_use(
             # The spawn's own task text drives the attachment payload; the
             # child's Codex session is not born yet, so the routing hook's
             # session id is the parent the child inherits items from.
-            attachments, request_timeout = routing_payload_within(
-                timeout, task, None, payload.get("session_id"), agent=AGENT_CODEX
+            attachments, _ = routing_payload_within(
+                max(0.0, deadline - time.monotonic()),
+                task,
+                None,
+                payload.get("session_id"),
+                agent=AGENT_CODEX,
             )
             decision, reason = request_routing_decision(
                 workspace,
                 token,
                 task,
                 available_models,
-                timeout=request_timeout,
+                timeout=deadline - time.monotonic(),
                 attribution_headers=attribution,
                 policy_version=policy_version,
                 latest_user_instruction=user_instruction,
@@ -256,6 +263,7 @@ def route_pre_tool_use(
             SUBAGENT_NOTICE_CONFIG, name_suffix=name_suffix, show_message=show_notice
         ),
         record_decision=record,
+        deadline=deadline,
     )
     return orchestrator.deny_output(decline) if decline else output
 
