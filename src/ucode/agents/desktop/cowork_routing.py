@@ -360,7 +360,7 @@ def _selection_failure(reason: str | None) -> dict:
     if status := re.match(r"router returned HTTP \d{3}\b", reason or ""):
         detail = "the " + status.group()
     elif re.search(r"timed out|timeout", reason or "", re.IGNORECASE):
-        detail = f"the router request timed out after {ROUTE_TIMEOUT_SECONDS:g} seconds"
+        detail = f"spawn routing timed out after {ROUTE_TIMEOUT_SECONDS:g} seconds"
     elif (reason or "").startswith("router request failed:"):
         detail = "the router could not be reached"
     else:

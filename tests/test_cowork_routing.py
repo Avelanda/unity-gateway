@@ -408,6 +408,26 @@ def test_hook_routes_preserves_assignment_and_records_model(configured, selected
     assert {key: traces[0][key] for key in payload["display"]} == payload["display"]
 
 
+def test_auth_timeout_reports_the_spawn_budget_before_selection(configured, monkeypatch):
+    monkeypatch.setattr(cowork_routing.routing, "SPAWN_ROUTE_BUDGET_S", 0.1)
+    release = Event()
+    started = Event()
+
+    def stalled_auth(*args, **kwargs):
+        started.set()
+        release.wait(5)
+        return "token"
+
+    monkeypatch.setattr(cowork_routing, "get_databricks_token", stalled_auth)
+    try:
+        output = cowork_routing.hook_output(spawn(), configured)
+        assert started.is_set()
+        assert "spawn routing timed out" in output["systemMessage"]
+        assert "model" not in output
+    finally:
+        release.set()
+
+
 def test_classifier_slower_than_spawn_budget_falls_back(configured, monkeypatch):
     monkeypatch.setattr(cowork_routing.routing, "SPAWN_ROUTE_BUDGET_S", 0.1)
     release_response = Event()
