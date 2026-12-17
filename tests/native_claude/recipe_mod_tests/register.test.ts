@@ -210,12 +210,10 @@ test('a failed body write releases the route gate for the next request', async (
 
   const next = $.turn.step({ turnId: 'uc', agentId: 'uc', index: 0,
     model: 'system.ai.claude-opus-4-8', messageCount: 1 });
-  const pending = next.next();
-  for (let i = 0; i < 40 && !ucStarted; i++) await Promise.resolve();
-  const continuedBeforeDeadline = ucStarted;
-  await clock.advance(30_000);
-  await pending;
-  expect(continuedBeforeDeadline).toBe(true);
+  // A leaked gate cannot make progress while its mock deadline is frozen.
+  await next.next();
+  expect(ucStarted).toBe(true);
+  expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)[RECIPE_FIELD]).toBe('task_v3');
 });
 
 test('a provider-service header keeps attribution for its bare upstream model', async ($, on) => {
