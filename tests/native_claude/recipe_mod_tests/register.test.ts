@@ -96,6 +96,7 @@ test('legacy model routes remove stale recipe fields before launch and every req
   for (const [model, recipe] of [
     ['system.ai.claude-opus-4-8', 'task_v3'],
     ['databricks-claude-opus-4-8', undefined],
+    ['databricks-claude-opus-4.8.0', undefined],
     ['custom.schema.endpoint', 'task_v3'],
     ['claude-opus-4-8', undefined],
     ['catalog..endpoint', undefined],
@@ -142,7 +143,7 @@ test('a stalled route read is cut off at its deadline', async ($, on) => {
   expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ caller_field: 'keep', [DEFAULT_MODEL_FIELD]: 'system.ai.claude-opus-5-5' });
 });
 
-test('parallel steps on different routes never build a request under the other route body', async ($, on) => {
+test('parallel route timeout keeps the latest body and does not lose a request', async ($, on) => {
   const env = setup(on, { ...routed, SMART_ROUTER_NAME: 'task_v3', CLAUDE_CODE_EXTRA_BODY: body });
   const seen: Record<string, string | undefined> = {};
   let releaseLegacy!: () => void;
@@ -160,13 +161,60 @@ test('parallel steps on different routes never build a request under the other r
   const uc = step('uc', 'system.ai.claude-opus-4-8');
   const ucFirst = uc.next();
   await new Promise((resolve) => setTimeout(resolve, 20));
-  // The legacy request is still being built, so the UC step has not rewritten the body.
+  // The opposite route waits behind the legacy request until the bounded gate expires.
   expect(seen.uc).toBeUndefined();
+  expect(seen.legacy).toBeDefined();
+  env.CLAUDE_CODE_EXTRA_BODY = '{"caller_field":"latest"}';
+  await clock.advance(30_000);
+  await ucFirst;
+  expect(JSON.parse(seen.uc!)).toEqual({ caller_field: 'latest', [RECIPE_FIELD]: 'task_v3' });
   releaseLegacy();
   await legacyFirst;
-  await ucFirst;
   expect(JSON.parse(seen.legacy!)).toEqual({ caller_field: 'keep' });
-  expect(JSON.parse(seen.uc!)).toEqual({ caller_field: 'keep', [RECIPE_FIELD]: 'task_v3' });
+});
+
+test('a failed body write releases the route gate for the next request', async ($, on) => {
+  const env: Record<string, string | undefined> = {
+    ...routed, SMART_ROUTER_NAME: 'task_v3', CLAUDE_CODE_EXTRA_BODY: body,
+  };
+  clock = mock.clock(on);
+  on('session.version', () => ({ value: { version: '2.1.290' } }));
+  on('session.model', () => ({ value: 'system.ai.claude-opus-4-8' }));
+  on('settings.read', () => ({ value: {} }));
+  on('env.get', ($, e) => ({ value: env[e.name] }));
+  let failBodyWrite = false;
+  on('env.set', (_$, e) => {
+    if (failBodyWrite && e.name === 'CLAUDE_CODE_EXTRA_BODY') {
+      failBodyWrite = false;
+      throw new Error('body write failed');
+    }
+    env[e.name] = e.value;
+    return { value: undefined };
+  });
+  on('session.start', ($, e) => ({ cwd: e.cwd }));
+  let ucStarted = false;
+  on('turn.step', async function* ($, e) {
+    if (e.turnId === 'uc') ucStarted = true;
+    yield { kind: 'text', index: 0, text: 'x' } as const;
+    return { turnId: e.turnId, index: e.index, answer: 'x', toolUses: [], stopReason: 'end_turn', usage: null } as const;
+  });
+  await $.session.start(start);
+  env.CLAUDE_CODE_EXTRA_BODY = '{"caller_field":"keep","smart_router_recipe_name":"stale"}';
+  failBodyWrite = true;
+  const failed = $.turn.step({ turnId: 'legacy', agentId: 'legacy', index: 0,
+    model: 'databricks-claude-opus-4-8', messageCount: 1 });
+  let rejected = false;
+  try { await failed.next(); } catch { rejected = true; }
+  expect(rejected).toBe(true);
+
+  const next = $.turn.step({ turnId: 'uc', agentId: 'uc', index: 0,
+    model: 'system.ai.claude-opus-4-8', messageCount: 1 });
+  const pending = next.next();
+  for (let i = 0; i < 40 && !ucStarted; i++) await Promise.resolve();
+  const continuedBeforeDeadline = ucStarted;
+  await clock.advance(30_000);
+  await pending;
+  expect(continuedBeforeDeadline).toBe(true);
 });
 
 test('a provider-service header keeps attribution for its bare upstream model', async ($, on) => {

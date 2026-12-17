@@ -145,17 +145,26 @@ async function apply(
   const rawDefaultModel = await $.env.get('UG_CLAUDE_DEFAULT_MODEL');
   const defaultModel = typeof rawDefaultModel === 'string' ? rawDefaultModel.trim() : '';
   if (flags === null && !defaultModel) return;
-  const current = await $.env.get('CLAUDE_CODE_EXTRA_BODY');
   const selected = model ?? await bounded($, () => $.session.model());
   const settings = await bounded($, () => $.settings.read());
   const headers = await $.env.get('ANTHROPIC_CUSTOM_HEADERS').catch(() => undefined);
   const provider = /^\s*databricks-model-provider-service\s*:\s*([^\r\n]+)$/im.exec(headers ?? '')?.[1].trim();
   // undefined: the route is unknown, so the recipe is neither added nor removed.
   let legacy: boolean | undefined;
-  if (typeof selected === 'string' && settings && typeof settings === 'object') {
-    const parts = (provider || settings.modelOverrides?.[selected] || selected).split('.', 3);
-    legacy = parts.length < 3 || parts.some(part => !part);
+  if (provider) {
+    const parts = provider.split('.', 3);
+    legacy = provider.startsWith('databricks-') || parts.length < 3 || parts.some(part => !part);
+  } else if (typeof selected === 'string' && settings && typeof settings === 'object') {
+    const override = settings.modelOverrides?.[selected];
+    const route = typeof override === 'string' && override ? override : selected;
+    const parts = route.split('.', 3);
+    legacy = route.startsWith('databricks-') || parts.length < 3 || parts.some(part => !part);
   }
+  // The process body may change while a route waits, so read it only after entering the gate.
+  if (enterRoute && (flags !== null || defaultModel)) {
+    await enterRoute(legacy === undefined ? 'unknown' : legacy ? 'legacy' : 'uc');
+  }
+  const current = await $.env.get('CLAUDE_CODE_EXTRA_BODY');
   let body: Record<string, unknown>;
   try {
     const parsed: unknown = current ? JSON.parse(current) : {};
@@ -178,8 +187,6 @@ async function apply(
   } else if (legacy === false && flags !== null && RECIPE_FIELD in body) {
     recipe = DISABLED_RECIPE;
   }
-  // Even a step that leaves the body alone is in flight: a later step on the other route must wait for it.
-  if (flags !== null && legacy !== undefined) await enterRoute?.(legacy ? 'legacy' : 'uc');
   // An empty marker sets nothing, so a caller's `default_model` stays.
   const fields: Record<string, unknown> = {};
   if (recipe !== undefined && body[RECIPE_FIELD] !== recipe) fields[RECIPE_FIELD] = recipe;
@@ -240,36 +247,36 @@ export function register(on: On): void {
   on('turn.step', async function* ($, e, next) {
     let release = () => {};
     const enterRoute = async (route: string) => { release = await gate.enter((ms, fire) => $.clock.after(ms, fire), route); };
-    await applyEntrypoint($, interactive, runningVersion);
-    if (!e.agentId) currentMainTurn = e.turnId;
-    if (await isCowork($)) {
-      coworkInitialized = true;
-      const states = e.agentId ? children : mainTurns;
-      const key = e.agentId ?? e.turnId;
-      let flags = states.get(key);
-      if (!flags && e.agentId) {
-        const saved = await $.store.get(await childStateKey($, e.agentId)).catch(() => undefined);
-        if (saved && typeof saved === 'object' && !Array.isArray(saved)) flags = saved as Record<string, unknown>;
-      }
-      if (!flags) {
-        flags = await routingFlags($) ?? undefined;
-        if (flags && e.agentId) await $.store.set(await childStateKey($, e.agentId), flags).catch(() => undefined);
-      }
-      if (flags) states.set(key, flags);
-      if (!e.agentId && states.size > 128) states.delete(states.keys().next().value!);
-      await apply($, flags ?? null, true, e.model, enterRoute);
-    } else {
-      await apply($, undefined, false, e.model, enterRoute);
-    }
-    const stream = next(e);
-    // The request is built before the first chunk arrives; releasing there frees the other route.
-    const firstChunkReleases = {
-      [Symbol.asyncIterator]() { return this; },
-      next: async (value?: unknown) => { try { return await stream.next(value as never); } finally { release(); } },
-      return: async (value?: unknown) => { release(); return stream.return(value as never); },
-      throw: async (error?: unknown) => { release(); return stream.throw(error); },
-    };
     try {
+      await applyEntrypoint($, interactive, runningVersion);
+      if (!e.agentId) currentMainTurn = e.turnId;
+      if (await isCowork($)) {
+        coworkInitialized = true;
+        const states = e.agentId ? children : mainTurns;
+        const key = e.agentId ?? e.turnId;
+        let flags = states.get(key);
+        if (!flags && e.agentId) {
+          const saved = await $.store.get(await childStateKey($, e.agentId)).catch(() => undefined);
+          if (saved && typeof saved === 'object' && !Array.isArray(saved)) flags = saved as Record<string, unknown>;
+        }
+        if (!flags) {
+          flags = await routingFlags($) ?? undefined;
+          if (flags && e.agentId) await $.store.set(await childStateKey($, e.agentId), flags).catch(() => undefined);
+        }
+        if (flags) states.set(key, flags);
+        if (!e.agentId && states.size > 128) states.delete(states.keys().next().value!);
+        await apply($, flags ?? null, true, e.model, enterRoute);
+      } else {
+        await apply($, undefined, false, e.model, enterRoute);
+      }
+      const stream = next(e);
+      // The request is built before the first chunk arrives; releasing there frees the other route.
+      const firstChunkReleases = {
+        [Symbol.asyncIterator]() { return this; },
+        next: async (value?: unknown) => { try { return await stream.next(value as never); } finally { release(); } },
+        return: async (value?: unknown) => { release(); return stream.return(value as never); },
+        throw: async (error?: unknown) => { release(); return stream.throw(error); },
+      };
       return yield* firstChunkReleases;
     } finally {
       release();

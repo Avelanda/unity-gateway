@@ -348,9 +348,9 @@ A failed write attempts to restore prior values and reports failure; the native 
 
 The launch and explicit toggles replace any existing `smart_router_recipe_name` body field on
 UC routes. The mod decides per request from the step's model, a `modelOverrides` entry or the
-`databricks-model-provider-service` header: a route with fewer than three dot-separated parts
-(`databricks-claude-*`, bare Claude names) is a legacy route served by gateway V2, which forwards
-the body to strict Anthropic validation and answers an extra field with HTTP 400. There the mod
+`databricks-model-provider-service` header: a `databricks-*` route or one with fewer than three
+dot-separated parts (such as a bare Claude name) is a legacy route served by gateway V2, which
+forwards the body to strict Anthropic validation and answers an extra field with HTTP 400. There the mod
 omits the recipe and removes one it wrote or found, but only in a ug-routed session; a session
 carrying only the default-model marker never routed, so a caller's field stays. The model and
 settings reads have a 5 s deadline; if either fails or stalls, the recipe is left untouched for that

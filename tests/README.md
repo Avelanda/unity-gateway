@@ -823,7 +823,8 @@ unit/component checks, not live workspace or sign-in coverage; CLI wiring is sep
 
 `native_claude/recipe_mod_tests/register.test.ts` covers the recipe mod's per-request route check:
 legacy and UC model routes, provider-service headers, marker-only sessions that keep a caller's
-recipe field, rejecting and stalled model/settings reads, and parallel steps on different routes.
+recipe field, rejecting and stalled model/settings reads, dotted `databricks-*` IDs, bounded
+cross-route waits that preserve the latest body, and gate release after a failed body write.
 `native_claude/test_mod.py::test_recipe_metadata_matches_gateway_model_route` sends real requests
 for direct and Auto, legacy and UC models and checks the recipe on the wire.
 
