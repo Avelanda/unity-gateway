@@ -5690,7 +5690,9 @@ def test_spawn_hook_drops_a_late_pick(monkeypatch, tmp_path, command, event, sta
     }
     try:
         result = CliRunner().invoke(
-            cli.app, [command, event, "--host", "https://routing.invalid"], input=json.dumps(payload)
+            cli.app,
+            [command, event, "--host", "https://routing.invalid"],
+            input=json.dumps(payload),
         )
         assert result.exit_code == 0, result.output
         assert reached.is_set()
