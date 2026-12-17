@@ -420,6 +420,7 @@ test('a restored label keeps only a true exact-launch verdict', () => {
 });
 
 test('a lone call ignores extra updatedInput and keeps its decision under its own row', async ($, on) => {
+  mock.clock(on);
   const calls: any[] = [];
   const logs: string[] = [];
   on('ui.log', ($, e) => { logs.push(e.text); return { value: undefined }; });
