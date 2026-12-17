@@ -1,7 +1,7 @@
 - date: 2026-12-16
 - test: `tests/test_claude_smart_routing_v2.py::test_claude_spawn_route_shares_one_budget_and_drops_late_picks`
 - kind: caught regression
-- PR: #0000
+- PR: #2468
 
 A subagent spawn waited for token refresh, attachment resolution, and selection in series. Each
 step had its own timeout, and the mod's process timeout was 35 seconds, so a spawn could wait
