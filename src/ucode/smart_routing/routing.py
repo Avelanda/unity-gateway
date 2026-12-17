@@ -1017,13 +1017,20 @@ def resolve_spawn_route(
         if deadline is None:
             decision, reason = decision_fn(task)
         else:
+            started = time.monotonic()
             bounded = run_within(deadline, lambda: decision_fn(task))
             if bounded is None:
                 reason = SPAWN_ROUTE_TIMED_OUT_REASON
-                metrics.failure(
+                metrics.record(
                     metrics.ROUTING_DECISION_DURATION_MS,
+                    (time.monotonic() - started) * 1000,
+                    routing_trigger=metrics.routing_trigger(),
+                )
+                metrics.failure(
+                    metrics.ROUTING_DECISION_OPERATION,
                     reason,
                     continued_with_fallback=True,
+                    routing_trigger=metrics.routing_trigger(),
                 )
                 decision = None
             else:

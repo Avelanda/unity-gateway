@@ -665,7 +665,7 @@ async function routeCall($: any, e: any, retry: boolean): Promise<string | undef
     const timeoutMs = await routeBudgetLeft($, budgetStart)
     if (timeoutMs <= 0) throw new Error('Routing deadline reached')
     const result = await $.process.run(command, {
-      stdin: JSON.stringify({ session_id, agent_id: agentId, tool_use_id, tool_name: tool, tool_input: input, root_model: rootModel, _legacy_hook_registered: legacyHookRegistered, _brief_retry: retry }),
+      stdin: JSON.stringify({ session_id, agent_id: agentId, tool_use_id, tool_name: tool, tool_input: input, root_model: rootModel, _legacy_hook_registered: legacyHookRegistered, _brief_retry: retry, _routing_timeout_ms: timeoutMs }),
       timeoutMs,
     })
     if (result.exitCode !== 0) throw new Error('Router command failed')

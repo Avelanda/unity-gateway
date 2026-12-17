@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from tests.conftest import metric_observations
 from ucode.codex_config import custom_catalog_path as _custom_catalog_path
 from ucode.constants import ENABLE_SMART_ROUTING_EFFORT_ENV_VAR
 from ucode.smart_routing import routing, session_env, v2
@@ -17,14 +18,10 @@ def _no_host_catalog(monkeypatch):
     monkeypatch.setattr("ucode.codex_config.custom_catalog_path", lambda: None)
 
 
-def test_spawn_deadline_miss_records_fallback_metric(monkeypatch):
-    failures = []
+def test_spawn_deadline_miss_records_fallback_metric(monkeypatch, metrics_recorder):
+    clock = iter([10.0, 10.25])
+    monkeypatch.setattr(routing.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(routing, "run_within", lambda _deadline, _fn: None)
-    monkeypatch.setattr(
-        routing.metrics,
-        "failure",
-        lambda *args, **kwargs: failures.append((args, kwargs)),
-    )
     result = routing.resolve_spawn_route(
         {"tool_name": "Agent", "tool_input": {"prompt": "task"}},
         is_spawn_agent=lambda name: name == "Agent",
@@ -33,12 +30,15 @@ def test_spawn_deadline_miss_records_fallback_metric(monkeypatch):
         deadline=0,
     )
     assert result is None
-    assert failures == [
-        (
-            (routing.metrics.ROUTING_DECISION_DURATION_MS, routing.SPAWN_ROUTE_TIMED_OUT_REASON),
-            {"continued_with_fallback": True},
-        )
-    ]
+    [(_, labels)] = metric_observations(metrics_recorder, routing.metrics.UG_CLI_ERROR)
+    assert labels["operation"] == "routing_decision"
+    assert labels["continued_with_fallback"] is True
+    assert labels["routing_trigger"] == "subagent"
+    [(duration, labels)] = metric_observations(
+        metrics_recorder, routing.metrics.ROUTING_DECISION_DURATION_MS
+    )
+    assert duration == 250
+    assert labels["routing_trigger"] == "subagent"
 
 
 @pytest.mark.parametrize("field", ["effort", "reasoning_effort"])

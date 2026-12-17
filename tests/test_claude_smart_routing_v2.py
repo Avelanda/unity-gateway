@@ -5657,7 +5657,8 @@ def test_spawn_hook_drops_a_late_pick(monkeypatch, tmp_path, command, event, sta
     controls = tmp_path / "session.env"
     controls.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("UCODE_SESSION_ENV_FILE", str(controls))
-    monkeypatch.setattr(routing, "SPAWN_ROUTE_BUDGET_S", 0.25)
+    if event != "route-subagent-mod":
+        monkeypatch.setattr(routing, "SPAWN_ROUTE_BUDGET_S", 0.25)
     monkeypatch.setattr(v2.claude_routing, "DECISIONS_PATH", tmp_path / "decisions.jsonl")
     release = threading.Event()
     reached = threading.Event()
@@ -5689,6 +5690,8 @@ def test_spawn_hook_drops_a_late_pick(monkeypatch, tmp_path, command, event, sta
         "tool_use_id": "t1",
         "tool_name": "spawn_agent" if command == "codex-router-hook" else "Agent",
         "tool_input": {"prompt": "inspect parser", "subagent_type": "general-purpose"},
+        # The mod has 2.25 s left; after its emission margin, every stage shares 0.25 s.
+        "_routing_timeout_ms": 2250,
     }
     try:
         result = CliRunner().invoke(

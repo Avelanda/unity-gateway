@@ -1160,6 +1160,7 @@ test('a stalled legacy settings read routes after the five-second deadline', asy
   await call;
   expect(request._legacy_hook_registered).toBe(true);
   expect(routerTimeoutMs).toBe(5000);
+  expect(request._routing_timeout_ms).toBe(5000);
 });
 
 for (const stage of ['root', 'settings', 'clock']) {

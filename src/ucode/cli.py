@@ -4198,7 +4198,14 @@ def claude_router_hook_cmd(
     if event == ROUTE_VALIDATION_MOD_EVENT:
         token = _router_hook_token(host, profile, use_pat)
     else:
-        deadline = time.monotonic() + smart_routing_routing.SPAWN_ROUTE_BUDGET_S
+        budget = smart_routing_routing.SPAWN_ROUTE_BUDGET_S
+        remaining_ms = payload.get("_routing_timeout_ms")
+        if isinstance(remaining_ms, (int, float)) and not isinstance(remaining_ms, bool):
+            from ucode.smart_routing import prompt_route
+
+            # Leave startup and output time before the mod kills this hook.
+            budget = min(budget, max(0.0, remaining_ms / 1000 - prompt_route.EMISSION_MARGIN_S))
+        deadline = time.monotonic() + budget
         token = smart_routing_routing.run_within(
             deadline, lambda: _router_hook_token(host, profile, use_pat, deadline)
         )
