@@ -357,9 +357,11 @@ settings reads have a 5 s deadline; if either fails or stalls, the recipe is lef
 request and the rest of the turn proceeds.
 
 `CLAUDE_CODE_EXTRA_BODY` is process-wide, so the mod serializes the body rewrite across parallel
-steps: a step on one route waits, up to 30 s, until in-flight steps on the other route have
-received their first chunk (the point where their request is built) before it rewrites the body.
-Steps on the same route never wait on each other.
+steps: a step on one route waits, up to 30 s, until in-flight steps on the other route have received
+their first chunk (the point where their request is built) before it rewrites the body. If another
+route is still in flight at the deadline, a ug-routed step proceeds with no recipe and removes an
+existing recipe from the shared body while preserving other fields. Cowork's late recipe
+initialization uses the same gate. Steps on the same route never wait on each other.
 The gateway must support body-recipe parsing.
 
 A ug-launched session gets a root `default_model` in its request body, routed or not. `ug`

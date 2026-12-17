@@ -143,19 +143,26 @@ test('a stalled route read is cut off at its deadline', async ($, on) => {
   expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ caller_field: 'keep', [DEFAULT_MODEL_FIELD]: 'system.ai.claude-opus-5-5' });
 });
 
-test('parallel route timeout keeps the latest body and does not lose a request', async ($, on) => {
+test('parallel route timeout uses a no-recipe fallback without losing requests', async ($, on) => {
   const env = setup(on, { ...routed, SMART_ROUTER_NAME: 'task_v3', CLAUDE_CODE_EXTRA_BODY: body });
   const seen: Record<string, string | undefined> = {};
-  let releaseLegacy!: () => void;
-  const legacyHeld = new Promise<void>((resolve) => { releaseLegacy = resolve; });
-  let signalStarted!: () => void;
-  const legacyStarted = new Promise<void>((resolve) => { signalStarted = resolve; });
+  let allowDispatch!: () => void;
+  const dispatch = new Promise<void>((resolve) => { allowDispatch = resolve; });
+  let signalLegacyStarted!: () => void;
+  const legacyStarted = new Promise<void>((resolve) => { signalLegacyStarted = resolve; });
+  let signalUcStarted!: () => void;
+  const ucStarted = new Promise<void>((resolve) => { signalUcStarted = resolve; });
+  let ucEntered = false;
   on('turn.step', async function* (_$, e) {
-    seen[e.turnId] = env.CLAUDE_CODE_EXTRA_BODY;
     if (e.turnId === 'legacy') {
-      signalStarted();
-      await legacyHeld;
+      signalLegacyStarted();
+    } else if (e.turnId === 'uc') {
+      ucEntered = true;
+      signalUcStarted();
     }
+    await dispatch;
+    // Both requests read the body only after the test releases the delayed dispatch.
+    seen[e.turnId] = env.CLAUDE_CODE_EXTRA_BODY;
     yield { kind: 'text', index: 0, text: 'x' } as const;
     return { turnId: e.turnId, index: e.index, answer: 'x', toolUses: [], stopReason: 'end_turn', usage: null } as const;
   });
@@ -166,16 +173,78 @@ test('parallel route timeout keeps the latest body and does not lose a request',
   const uc = step('uc', 'system.ai.claude-opus-4-8');
   const ucFirst = uc.next();
   await clock.advance(0);
-  // The opposite route waits behind the legacy request until the bounded gate expires.
-  expect(seen.uc).toBeUndefined();
-  expect(seen.legacy).toBeDefined();
-  env.CLAUDE_CODE_EXTRA_BODY = '{"caller_field":"latest"}';
+  expect(ucEntered).toBe(false);
+  env.CLAUDE_CODE_EXTRA_BODY = '{"caller_field":"latest","smart_router_recipe_name":"stale"}';
   await clock.advance(30_000);
-  await ucFirst;
-  expect(JSON.parse(seen.uc!)).toEqual({ caller_field: 'latest', [RECIPE_FIELD]: 'task_v3' });
-  releaseLegacy();
-  await legacyFirst;
+  expect(ucEntered).toBe(true);
+  await ucStarted;
+  expect(env.CLAUDE_CODE_EXTRA_BODY).toBe('{"caller_field":"latest"}');
+  allowDispatch();
+  expect(await legacyFirst).toEqual({ done: false, value: { kind: 'text', index: 0, text: 'x' } });
+  expect(await ucFirst).toEqual({ done: false, value: { kind: 'text', index: 0, text: 'x' } });
+  await legacy.next();
+  await uc.next();
+  expect(JSON.parse(seen.legacy!)).toEqual({ caller_field: 'latest' });
+  expect(JSON.parse(seen.uc!)).toEqual({ caller_field: 'latest' });
+
+  const nextUc = step('uc-after-timeout', 'system.ai.claude-opus-4-8');
+  await nextUc.next();
+  await nextUc.next();
+  expect(JSON.parse(seen['uc-after-timeout']!)).toEqual({ caller_field: 'latest', [RECIPE_FIELD]: 'task_v3' });
+});
+
+test('late Cowork recipe initialization waits for an in-flight legacy request', async ($, on) => {
+  const env = setup(on, {
+    ...routed, SMART_ROUTER_NAME: 'task_v3', UCODE_SESSION_ENV_FILE: '/session/env.json',
+    CLAUDE_CODE_EXTRA_BODY: body,
+  });
+  const seen: Record<string, string | undefined> = {};
+  let allowLegacyDispatch!: () => void;
+  const legacyDispatch = new Promise<void>((resolve) => { allowLegacyDispatch = resolve; });
+  let signalLegacyStarted!: () => void;
+  const legacyStarted = new Promise<void>((resolve) => { signalLegacyStarted = resolve; });
+  let signalRecipeSetApplied!: () => void;
+  const recipeSetApplied = new Promise<void>((resolve) => { signalRecipeSetApplied = resolve; });
+  let recipeName = env.SMART_ROUTER_NAME;
+  on('fs.read', () => ({value: JSON.stringify({ENABLE_SMART_ROUTING_SUBAGENT_ONLY: '1'})}));
+  Object.defineProperty(env, 'SMART_ROUTER_NAME', {
+    configurable: true,
+    get: () => recipeName,
+    set: (value: string | undefined) => {
+      recipeName = value;
+      signalRecipeSetApplied();
+    },
+  });
+  on('turn.step', async function* (_$, e) {
+    if (e.turnId === 'legacy') {
+      signalLegacyStarted();
+      await legacyDispatch;
+    }
+    seen[e.turnId] = env.CLAUDE_CODE_EXTRA_BODY;
+    yield { kind: 'text', index: 0, text: 'x' } as const;
+    return { turnId: e.turnId, index: e.index, answer: 'x', toolUses: [], stopReason: 'end_turn', usage: null } as const;
+  });
+  await $.session.start(start);
+  const legacy = $.turn.step({ turnId: 'legacy', agentId: 'legacy', index: 0,
+    model: 'databricks-claude-opus-4-8', messageCount: 1 });
+  const legacyFirst = legacy.next();
+  await legacyStarted;
+
+  // The native Cowork module can appear after session start and the first turn began.
+  env.UCODE_SESSION_ENV_FILE = '/session/controls.cowork.json';
+  let recipeSetFinished = false;
+  const recipeSet = $.env.set('SMART_ROUTER_NAME', 'task_v3').then(() => { recipeSetFinished = true; });
+  await recipeSetApplied;
+  await clock.advance(0);
+  expect(recipeSetFinished).toBe(false);
+  expect(env.CLAUDE_CODE_EXTRA_BODY).toBe('{"caller_field":"keep"}');
+
+  allowLegacyDispatch();
+  expect(await legacyFirst).toEqual({ done: false, value: { kind: 'text', index: 0, text: 'x' } });
+  await legacy.next();
+  await recipeSet;
   expect(JSON.parse(seen.legacy!)).toEqual({ caller_field: 'keep' });
+  expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ caller_field: 'keep', [RECIPE_FIELD]: 'task_v3' });
 });
 
 test('a failed body write releases the route gate for the next request', async ($, on) => {

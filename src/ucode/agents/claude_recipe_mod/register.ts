@@ -79,20 +79,29 @@ class RequestGate {
     for (const resolve of this.waiters.splice(0)) resolve();
   }
 
-  async enter(after: (ms: number, fire: () => void) => { cancel: () => void }, route: string): Promise<() => void> {
+  async enter(
+    after: (ms: number, fire: () => void) => { cancel: () => void },
+    route: string,
+  ): Promise<{ release: () => void; contended: boolean }> {
     let expired = false;
     const deadline = after(GATE_WAIT_MS, () => { expired = true; this.wake(); });
     while (!expired && [...this.building].some(([other, count]) => other !== route && count > 0)) {
       await new Promise<void>((resolve) => this.waiters.push(resolve));
     }
     deadline.cancel();
+    // Expiry is fail-soft: the caller continues without a recipe while the other
+    // route remains active.
+    const contended = expired && [...this.building].some(([other, count]) => other !== route && count > 0);
     this.building.set(route, (this.building.get(route) ?? 0) + 1);
     let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.building.set(route, this.building.get(route)! - 1);
-      this.wake();
+    return {
+      contended,
+      release: () => {
+        if (released) return;
+        released = true;
+        this.building.set(route, this.building.get(route)! - 1);
+        this.wake();
+      },
     };
   }
 }
@@ -139,7 +148,7 @@ async function apply(
   flags?: Record<string, unknown> | null,
   recordDisabledRecipe = false,
   model?: string,
-  enterRoute?: (route: string) => Promise<void>,
+  enterRoute?: (route: string) => Promise<boolean>,
 ): Promise<void> {
   if (flags === undefined) flags = await routingFlags($);
   const rawDefaultModel = await $.env.get('UG_CLAUDE_DEFAULT_MODEL');
@@ -160,9 +169,10 @@ async function apply(
     const parts = route.split('.', 3);
     legacy = route.startsWith('databricks-') || parts.length < 3 || parts.some(part => !part);
   }
+  let contended = false;
   // The process body may change while a route waits, so read it only after entering the gate.
   if (enterRoute && (flags !== null || defaultModel)) {
-    await enterRoute(legacy === undefined ? 'unknown' : legacy ? 'legacy' : 'uc');
+    contended = await enterRoute(legacy === undefined ? 'unknown' : legacy ? 'legacy' : 'uc');
   }
   const current = await $.env.get('CLAUDE_CODE_EXTRA_BODY');
   let body: Record<string, unknown>;
@@ -176,15 +186,16 @@ async function apply(
   // The recipe: a routed session carries one, a disabled session only rewrites one already
   // there, and a body ug never routed gains none. `flags !== null` is checked directly so
   // strict TypeScript narrows `flags` past its reassignment above.
+  // A timed-out cross-route step falls back to no recipe while the body is shared.
   let recipe: string | undefined;
-  if (legacy === false && flags !== null && isRoutingEnabled(flags)) {
+  if (!contended && legacy === false && flags !== null && isRoutingEnabled(flags)) {
     const configured = await $.env.get('SMART_ROUTER_NAME');
     recipe = typeof configured === 'string' && configured.trim() ? configured : DEFAULT_RECIPE;
-  } else if (legacy === false && flags !== null && recordDisabledRecipe) {
+  } else if (!contended && legacy === false && flags !== null && recordDisabledRecipe) {
     // Explicit task controls record off even when a settings reload dropped the recipe field;
     // a session carrying only the marker never routed, so nothing is recorded for it.
     recipe = DISABLED_RECIPE;
-  } else if (legacy === false && flags !== null && RECIPE_FIELD in body) {
+  } else if (!contended && legacy === false && flags !== null && RECIPE_FIELD in body) {
     recipe = DISABLED_RECIPE;
   }
   // An empty marker sets nothing, so a caller's `default_model` stays.
@@ -192,7 +203,7 @@ async function apply(
   if (recipe !== undefined && body[RECIPE_FIELD] !== recipe) fields[RECIPE_FIELD] = recipe;
   if (defaultModel && body[DEFAULT_MODEL_FIELD] !== defaultModel) fields[DEFAULT_MODEL_FIELD] = defaultModel;
   // Nothing added or removed leaves the caller's body byte-identical.
-  const removeRecipe = legacy === true && flags !== null && RECIPE_FIELD in body;
+  const removeRecipe = flags !== null && (legacy === true || contended) && RECIPE_FIELD in body;
   if (Object.keys(fields).length === 0 && !removeRecipe) return;
   if (removeRecipe) delete body[RECIPE_FIELD];
   const merged = mergeExtraBody(removeRecipe ? JSON.stringify(body) : current, fields);
@@ -214,8 +225,18 @@ export function register(on: On): void {
       const flags = await routingFlags($);
       if (flags) {
         if (currentMainTurn) mainTurns.set(currentMainTurn, flags);
-        await apply($, flags, true);
-        coworkInitialized = true;
+        let release = () => {};
+        const enterRoute = async (route: string) => {
+          const entered = await gate.enter((ms, fire) => $.clock.after(ms, fire), route);
+          release = entered.release;
+          return entered.contended;
+        };
+        try {
+          await apply($, flags, true, undefined, enterRoute);
+          coworkInitialized = true;
+        } finally {
+          release();
+        }
       }
     }
     return result;
@@ -246,7 +267,11 @@ export function register(on: On): void {
   // recipe again before each one.
   on('turn.step', async function* ($, e, next) {
     let release = () => {};
-    const enterRoute = async (route: string) => { release = await gate.enter((ms, fire) => $.clock.after(ms, fire), route); };
+    const enterRoute = async (route: string) => {
+      const entered = await gate.enter((ms, fire) => $.clock.after(ms, fire), route);
+      release = entered.release;
+      return entered.contended;
+    };
     try {
       await applyEntrypoint($, interactive, runningVersion);
       if (!e.agentId) currentMainTurn = e.turnId;
