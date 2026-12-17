@@ -16,7 +16,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import metadata
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -2449,7 +2449,8 @@ class TestSubcommandRouting:
         }
         with (
             patch(
-                "ucode.custom_oauth.get_databricks_token", return_value="fresh-token"
+                "ucode.smart_routing.prompt_route._refresh_token_child",
+                return_value="fresh-token",
             ) as mock_token,
             patch(
                 "ucode.smart_routing.codex_routing.route_pre_tool_use",
@@ -2579,7 +2580,9 @@ class TestSubcommandRouting:
             {"OAUTH_TOKEN": _jwt(time.time() + 90)}
         )
 
-        mock_token.assert_called_once_with("https://example.com", "my-profile", force_refresh=True)
+        mock_token.assert_called_once_with(
+            "https://example.com", "my-profile", force_refresh=True, deadline=ANY
+        )
         assert mock_route.call_args.kwargs["token"] == "fresh-token"
 
     def test_codex_subagent_hook_refreshes_opaque_oauth_token(self, monkeypatch):
@@ -2587,7 +2590,9 @@ class TestSubcommandRouting:
 
         mock_token, mock_route = self._invoke_codex_subagent_hook({"OAUTH_TOKEN": "opaque-token"})
 
-        mock_token.assert_called_once_with("https://example.com", "my-profile", force_refresh=True)
+        mock_token.assert_called_once_with(
+            "https://example.com", "my-profile", force_refresh=True, deadline=ANY
+        )
         assert mock_route.call_args.kwargs["token"] == "fresh-token"
 
     def test_codex_subagent_hook_takes_the_cached_token_without_a_launch_token(self, monkeypatch):
@@ -2596,7 +2601,9 @@ class TestSubcommandRouting:
 
         mock_token, mock_route = self._invoke_codex_subagent_hook({})
 
-        mock_token.assert_called_once_with("https://example.com", "my-profile", force_refresh=False)
+        mock_token.assert_called_once_with(
+            "https://example.com", "my-profile", force_refresh=False, deadline=ANY
+        )
         assert mock_route.call_args.kwargs["token"] == "fresh-token"
 
     def test_codex_subagent_hook_reuses_bearer(self):
@@ -2690,6 +2697,7 @@ class TestSubcommandRouting:
                 available_models=["system.ai.claude-opus-4-8"],
                 audit_decision=True,
                 hook_output=False,
+                deadline=ANY,
             )
         else:
             assert result.output == ""
@@ -2750,8 +2758,9 @@ class TestSubcommandRouting:
             ),
             patch("ucode.custom_oauth.get_databricks_token") as default_token,
             patch(
-                "ucode.custom_oauth.get_custom_client_token", return_value="custom-token"
-            ) as custom_token,
+                "ucode.smart_routing.prompt_route._refresh_token_child",
+                return_value="custom-token",
+            ) as refresh_child,
             patch(
                 "ucode.cli.smart_routing_v2.route_claude_subagent", return_value={"model": "m"}
             ) as route,
@@ -2771,13 +2780,10 @@ class TestSubcommandRouting:
             )
         assert result.exit_code == 0, result.output
         default_token.assert_not_called()
-        custom_token.assert_called_once_with(
-            "https://example.com",
-            "custom-client",
-            "http://localhost:8020",
-            scopes=["offline_access", "all-apis"],
-            profile="custom-profile",
-            force_refresh=True,
+        # The launch's client is selected inside the budgeted refresh child, not in
+        # this process; the child's own selection is covered in test_claude_prompt_budget.
+        refresh_child.assert_called_once_with(
+            "https://example.com", "my-profile", force_refresh=True, deadline=ANY
         )
         assert route.call_args.kwargs["token"] == "custom-token"
 
