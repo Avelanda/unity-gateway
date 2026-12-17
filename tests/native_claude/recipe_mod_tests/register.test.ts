@@ -203,9 +203,10 @@ test('a failed body write releases the route gate for the next request', async (
   failBodyWrite = true;
   const failed = $.turn.step({ turnId: 'legacy', agentId: 'legacy', index: 0,
     model: 'databricks-claude-opus-4-8', messageCount: 1 });
-  let rejected = false;
-  try { await failed.next(); } catch { rejected = true; }
-  expect(rejected).toBe(true);
+  // Claude skips a failed hook and continues the native turn.
+  expect((await failed.next()).value).toEqual({ kind: 'text', index: 0, text: 'x' });
+  expect(failBodyWrite).toBe(false);
+  expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)[RECIPE_FIELD]).toBe('stale');
 
   const next = $.turn.step({ turnId: 'uc', agentId: 'uc', index: 0,
     model: 'system.ai.claude-opus-4-8', messageCount: 1 });
