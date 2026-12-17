@@ -142,7 +142,7 @@ const SPAWN_ROUTE_BUDGET_MS = 10000
 async function routeBudgetLeft($: any, start: number | undefined): Promise<number> {
   const current = await now($)
   if (start === undefined || current === undefined) return SPAWN_ROUTE_BUDGET_MS
-  return Math.max(1, SPAWN_ROUTE_BUDGET_MS - (current - start))
+  return Math.max(0, SPAWN_ROUTE_BUDGET_MS - (current - start))
 }
 
 async function legacyHookMayBeRegistered($: any, tool: string, waitMs: number): Promise<boolean> {
@@ -605,6 +605,7 @@ async function routeCall($: any, e: any, retry: boolean): Promise<string | undef
   const budgetStart = await now($)
   await routing.waitForRoot?.($)
   if (e.tool_use_id && (records.has(e.tool_use_id) || attempted.has(e.tool_use_id))) return
+  if (await routeBudgetLeft($, budgetStart) <= 0) return
   const { tool, tool_use_id, agentId, ...input } = e
   if (tool_use_id) attempted.add(tool_use_id)
   let selected = ''
@@ -655,10 +656,13 @@ async function routeCall($: any, e: any, retry: boolean): Promise<string | undef
   try {
     const session_id = await $.session.id()
     sessionId = session_id
-    const legacyHookRegistered = await legacyHookMayBeRegistered($, tool, await routeBudgetLeft($, budgetStart))
+    const settingsWaitMs = Math.min(5000, await routeBudgetLeft($, budgetStart))
+    const legacyHookRegistered = await legacyHookMayBeRegistered($, tool, settingsWaitMs)
+    const timeoutMs = await routeBudgetLeft($, budgetStart)
+    if (timeoutMs <= 0) return
     const result = await $.process.run(command, {
       stdin: JSON.stringify({ session_id, agent_id: agentId, tool_use_id, tool_name: tool, tool_input: input, root_model: rootModel, _legacy_hook_registered: legacyHookRegistered, _brief_retry: retry }),
-      timeoutMs: await routeBudgetLeft($, budgetStart),
+      timeoutMs,
     })
     if (result.exitCode !== 0) throw new Error('Router command failed')
     // An empty response means routing is disabled or no model could be selected.

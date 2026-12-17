@@ -3880,7 +3880,6 @@ def codex_router_hook_cmd(
     workspace_id: Annotated[str | None, typer.Option("--workspace-id", hidden=True)] = None,
 ) -> None:
     """Run a Codex smart-routing lifecycle hook."""
-    deadline = time.monotonic() + smart_routing_routing.SPAWN_ROUTE_BUDGET_S
     if host and workspace_id:
         pin(host, workspace_id)
     import json
@@ -3943,6 +3942,7 @@ def codex_router_hook_cmd(
     if enabled:
         if not host:
             return
+        deadline = time.monotonic() + smart_routing_routing.SPAWN_ROUTE_BUDGET_S
         token = smart_routing_routing.run_within(
             deadline, lambda: _router_hook_token(host, profile, use_pat, deadline)
         )
@@ -4117,7 +4117,6 @@ def claude_router_hook_cmd(
     workspace_id: Annotated[str | None, typer.Option("--workspace-id", hidden=True)] = None,
 ) -> None:
     """Run a Claude Code smart-routing lifecycle hook."""
-    deadline = time.monotonic() + smart_routing_routing.SPAWN_ROUTE_BUDGET_S
     if host and workspace_id:
         pin(host, workspace_id)
     import json
@@ -4196,13 +4195,13 @@ def claude_router_hook_cmd(
     if refusal is not None:
         sys.stdout.write(json.dumps(refusal))
         return
-    token = (
-        _router_hook_token(host, profile, use_pat)
-        if event == ROUTE_VALIDATION_MOD_EVENT
-        else smart_routing_routing.run_within(
+    if event == ROUTE_VALIDATION_MOD_EVENT:
+        token = _router_hook_token(host, profile, use_pat)
+    else:
+        deadline = time.monotonic() + smart_routing_routing.SPAWN_ROUTE_BUDGET_S
+        token = smart_routing_routing.run_within(
             deadline, lambda: _router_hook_token(host, profile, use_pat, deadline)
         )
-    )
     if not token:
         return
     if event == ROUTE_VALIDATION_MOD_EVENT:

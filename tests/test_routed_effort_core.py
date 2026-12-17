@@ -17,6 +17,30 @@ def _no_host_catalog(monkeypatch):
     monkeypatch.setattr("ucode.codex_config.custom_catalog_path", lambda: None)
 
 
+def test_spawn_deadline_miss_records_fallback_metric(monkeypatch):
+    failures = []
+    monkeypatch.setattr(routing, "run_within", lambda _deadline, _fn: None)
+    monkeypatch.setattr(
+        routing.metrics,
+        "failure",
+        lambda *args, **kwargs: failures.append((args, kwargs)),
+    )
+    result = routing.resolve_spawn_route(
+        {"tool_name": "Agent", "tool_input": {"prompt": "task"}},
+        is_spawn_agent=lambda name: name == "Agent",
+        decision_fn=lambda _task: pytest.fail("Expired spawn budget must not return a pick"),
+        model_id_mapper=lambda model: model,
+        deadline=0,
+    )
+    assert result is None
+    assert failures == [
+        (
+            (routing.metrics.ROUTING_DECISION_DURATION_MS, routing.SPAWN_ROUTE_TIMED_OUT_REASON),
+            {"continued_with_fallback": True},
+        )
+    ]
+
+
 @pytest.mark.parametrize("field", ["effort", "reasoning_effort"])
 def test_explicit_spawn_effort_wins(field):
     route = routing.resolve_spawn_route(

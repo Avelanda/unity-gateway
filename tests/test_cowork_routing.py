@@ -7,7 +7,6 @@ import json
 import os
 import shlex
 import sys
-import time
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -409,14 +408,15 @@ def test_hook_routes_preserves_assignment_and_records_model(configured, selected
     assert {key: traces[0][key] for key in payload["display"]} == payload["display"]
 
 
-def test_classifier_slower_than_spawn_budget_falls_back_within_ten_seconds(configured):
+def test_classifier_slower_than_spawn_budget_falls_back(configured, monkeypatch):
+    monkeypatch.setattr(cowork_routing.routing, "SPAWN_ROUTE_BUDGET_S", 0.1)
     release_response = Event()
 
     # Only the external classifier is replaced; use a real delayed HTTP response.
     class Classifier(BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
-            release_response.wait(11)
+            release_response.wait()
             body = json.dumps(
                 {"route_selection": [{"route_option": {"model": SONNET, "harness": "claude"}}]}
             ).encode()
@@ -442,9 +442,7 @@ def test_classifier_slower_than_spawn_budget_falls_back_within_ten_seconds(confi
             saved["workspace"] = recorder.url
             state.save_state(saved)
             payload = spawn()
-            started = time.monotonic()
             output = cowork_routing.hook_output(payload, configured)
-            elapsed = time.monotonic() - started
             requests = recorder.requests_after(0)
             assert requests
             for request in requests:
@@ -459,8 +457,7 @@ def test_classifier_slower_than_spawn_budget_falls_back_within_ten_seconds(confi
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
-    # The spawn waits for the classifier only within its budget, then keeps its own model.
-    assert elapsed < cowork_routing.ROUTE_TIMEOUT_SECONDS + 0.5, elapsed
+    # The spawn drops a classifier response that arrives after its shared budget.
     assert "model" not in output
     assert "timed out" in output["systemMessage"]
     assert not session_log.read_decisions("cowork", "session")

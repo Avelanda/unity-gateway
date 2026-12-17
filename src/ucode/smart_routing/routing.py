@@ -1018,9 +1018,16 @@ def resolve_spawn_route(
             decision, reason = decision_fn(task)
         else:
             bounded = run_within(deadline, lambda: decision_fn(task))
-            decision, reason = (
-                bounded if bounded is not None else (None, SPAWN_ROUTE_TIMED_OUT_REASON)
-            )
+            if bounded is None:
+                reason = SPAWN_ROUTE_TIMED_OUT_REASON
+                metrics.failure(
+                    metrics.ROUTING_DECISION_DURATION_MS,
+                    reason,
+                    continued_with_fallback=True,
+                )
+                decision = None
+            else:
+                decision, reason = bounded
     if decision is None:
         logging.getLogger(__name__).debug(
             "Smart Router could not route subagent: %s", reason or "no routing decision"

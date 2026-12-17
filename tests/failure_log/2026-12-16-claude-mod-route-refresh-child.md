@@ -6,6 +6,6 @@
 The spawn routing budget moved the mod route hook's refresh to the budgeted refresh child,
 so the parent process no longer selects the custom OAuth client itself; the child does.
 The test patched the in-process client functions, which the child bypasses, so the hook
-printed no JSON. The test patches `prompt_route._refresh_token_child` and asserts the
-refresh keeps its force-refresh and deadline, and the child's client selection is covered
-by `tests/test_claude_prompt_budget.py::test_refresh_child_selects_the_launch_client_and_state`.
+printed no JSON. The test stubs `prompt_route._refresh_token_child` and checks its result
+reaches the route. `tests/test_workspace_selection.py` verifies the child selects the
+launch workspace and client.

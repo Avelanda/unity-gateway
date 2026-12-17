@@ -1133,6 +1133,8 @@ for (const failure of ['rejected', 'missing'] as const) {
 test('a stalled legacy settings read routes after the five-second deadline', async () => {
   let hook: any;
   let request: any;
+  let routerTimeoutMs: number | undefined;
+  let now = 0;
   let entered!: () => void;
   const reading = new Promise<void>((resolve) => { entered = resolve; });
   const deadlines: { ms: number; fire: () => void }[] = [];
@@ -1141,12 +1143,13 @@ test('a stalled legacy settings read routes after the five-second deadline', asy
   const engine = {
     session: { id: async () => 's1', model: async () => 'root' }, env: { get: async () => undefined },
     settings: { read: async () => { entered(); return new Promise(() => {}); } },
-    process: { run: async (_command: string[], init: {stdin: string}) => {
+    process: { run: async (_command: string[], init: {stdin: string; timeoutMs: number}) => {
       request = JSON.parse(init.stdin);
+      routerTimeoutMs = init.timeoutMs;
       return { exitCode: 0, stderr: '', stdout: JSON.stringify({ model: 'sonnet', rationale: '' }) };
     } },
-    clock: { now: () => 0, every: () => ({ cancel() {} }), after: (ms: number, fire: () => void) => {
-      deadlines.push({ ms, fire }); return { cancel() {} };
+    clock: { now: () => now, every: () => ({ cancel() {} }), after: (ms: number, fire: () => void) => {
+      deadlines.push({ ms, fire: () => { now += ms; fire(); } }); return { cancel() {} };
     } },
     ui: { invalidate() {}, log() {} },
   };
@@ -1156,6 +1159,32 @@ test('a stalled legacy settings read routes after the five-second deadline', asy
   deadlines[0].fire();
   await call;
   expect(request._legacy_hook_registered).toBe(true);
+  expect(routerTimeoutMs).toBe(5000);
+});
+
+test('an exhausted spawn budget skips router startup', async () => {
+  let hook: any;
+  let now = 0;
+  let settingsReads = 0;
+  let processRuns = 0;
+  registerSubagentRouting(((event: string, ...args: any[]) => { if (event === 'tool.call') hook = args.at(-1); }) as any,
+    { routeCommand: ['/bin/ug'] } as any,
+    undefined,
+    async () => { now = 10000; });
+  const engine = {
+    session: { id: async () => 's1', model: async () => 'root' },
+    settings: { read: async () => { settingsReads++; return {}; } },
+    process: { run: async () => { processRuns++; return { exitCode: 0, stderr: '', stdout: '' }; } },
+    clock: { now: () => now },
+  };
+  const result = await hook(
+    engine,
+    { tool: 'Agent', tool_use_id: 'tool-1', prompt: 'inspect', subagent_type: 'worker' },
+    async () => ({ result: 'original spawn' }),
+  );
+  expect(settingsReads).toBe(0);
+  expect(processRuns).toBe(0);
+  expect(result).toEqual({ result: 'original spawn' });
 });
 
 test('a registered stream reports its matching legacy hook', {
