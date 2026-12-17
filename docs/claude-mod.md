@@ -346,7 +346,20 @@ untouched, and UG no longer adds a recipe header to Claude's settings.
 Recipe line breaks and extra bodies that are not JSON objects are rejected.
 A failed write attempts to restore prior values and reports failure; the native environment API does not provide an atomic transaction.
 
-The launch and explicit toggles replace any existing `smart_router_recipe_name` body field.
+The launch and explicit toggles replace any existing `smart_router_recipe_name` body field on
+UC routes. The mod decides per request from the step's model, a `modelOverrides` entry or the
+`databricks-model-provider-service` header: a route with fewer than three dot-separated parts
+(`databricks-claude-*`, bare Claude names) is a legacy route served by gateway V2, which forwards
+the body to strict Anthropic validation and answers an extra field with HTTP 400. There the mod
+omits the recipe and removes one it wrote or found, but only in a ug-routed session; a session
+carrying only the default-model marker never routed, so a caller's field stays. The model and
+settings reads have a 5 s deadline; if either fails or stalls, the recipe is left untouched for that
+request and the rest of the turn proceeds.
+
+`CLAUDE_CODE_EXTRA_BODY` is process-wide, so the mod serializes the body rewrite across parallel
+steps: a step on one route waits, up to 30 s, until in-flight steps on the other route have
+received their first chunk (the point where their request is built) before it rewrites the body.
+Steps on the same route never wait on each other.
 The gateway must support body-recipe parsing.
 
 A ug-launched session gets a root `default_model` in its request body, routed or not. `ug`

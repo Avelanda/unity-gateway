@@ -821,6 +821,12 @@ later-page failure coverage remain separate.
 Obsolete account-token tests are replaced by workspace-auth assertions. These are
 unit/component checks, not live workspace or sign-in coverage; CLI wiring is separate.
 
+`native_claude/recipe_mod_tests/register.test.ts` covers the recipe mod's per-request route check:
+legacy and UC model routes, provider-service headers, marker-only sessions that keep a caller's
+recipe field, rejecting and stalled model/settings reads, and parallel steps on different routes.
+`native_claude/test_mod.py::test_recipe_metadata_matches_gateway_model_route` sends real requests
+for direct and Auto, legacy and UC models and checks the recipe on the wire.
+
 Claude mod entry-point coverage lives in `test_claude_mod.py` (generated plugin contents),
 `test_claude_smart_routing_v2.py` (launch wiring), and the explicitly selected
 `native_claude/test_mod.py` suite. Claude 2.1.290 validates the module and runs its

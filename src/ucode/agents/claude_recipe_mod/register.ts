@@ -11,6 +11,8 @@ import { isRoutingEnabled } from './routing-state.ts';
 // A `/smart-router` toggle lands in the environment during its command, and this mod re-reads
 // the flags on every turn step, so the next request carries it whatever the order of the mods.
 // Only the recipe and `default_model` body fields are managed; legacy routes omit the recipe.
+// A session that carries only the default-model marker never routed, so a caller's recipe
+// field stays; a route that cannot be read in time drops only the recipe adjustment.
 // The mod also tags Claude's entrypoint for published configurations.
 
 // Preserve Claude's entrypoint for gateway interaction-mode parsing.
@@ -45,6 +47,53 @@ async function applyEntrypoint($: EngineInterface, interactive: boolean | undefi
     if (tagged !== undefined) await $.env.set('ANTHROPIC_CUSTOM_HEADERS', tagged);
   } catch {
     // Attribution is best-effort; never block the recipe or the turn.
+  }
+}
+
+const ROUTE_READ_DEADLINE_MS = 5000;
+const GATE_WAIT_MS = 30000;
+
+// The route read only picks the recipe field, so a failed or stalled read never blocks a request.
+async function bounded<T>($: EngineInterface, read: () => Promise<T>): Promise<T | undefined> {
+  let timer: { cancel: () => void } | undefined;
+  try {
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = $.clock.after(ROUTE_READ_DEADLINE_MS, () => resolve(undefined));
+    });
+    return await Promise.race([Promise.resolve().then(read), deadline]);
+  } catch {
+    return undefined;
+  } finally {
+    timer?.cancel();
+  }
+}
+
+// `CLAUDE_CODE_EXTRA_BODY` is process-wide, so parallel steps on different routes would overwrite
+// each other's body before their requests are built. A step that must rewrite the body waits until
+// in-flight steps of the other route have received their first chunk (the request is built by then).
+class RequestGate {
+  private readonly building = new Map<string, number>();
+  private waiters: Array<() => void> = [];
+
+  private wake(): void {
+    for (const resolve of this.waiters.splice(0)) resolve();
+  }
+
+  async enter(after: (ms: number, fire: () => void) => { cancel: () => void }, route: string): Promise<() => void> {
+    let expired = false;
+    const deadline = after(GATE_WAIT_MS, () => { expired = true; this.wake(); });
+    while (!expired && [...this.building].some(([other, count]) => other !== route && count > 0)) {
+      await new Promise<void>((resolve) => this.waiters.push(resolve));
+    }
+    deadline.cancel();
+    this.building.set(route, (this.building.get(route) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.building.set(route, this.building.get(route)! - 1);
+      this.wake();
+    };
   }
 }
 
@@ -90,18 +139,23 @@ async function apply(
   flags?: Record<string, unknown> | null,
   recordDisabledRecipe = false,
   model?: string,
+  enterRoute?: (route: string) => Promise<void>,
 ): Promise<void> {
   if (flags === undefined) flags = await routingFlags($);
   const rawDefaultModel = await $.env.get('UG_CLAUDE_DEFAULT_MODEL');
   const defaultModel = typeof rawDefaultModel === 'string' ? rawDefaultModel.trim() : '';
   if (flags === null && !defaultModel) return;
   const current = await $.env.get('CLAUDE_CODE_EXTRA_BODY');
-  const selected = model ?? await $.session.model();
-  const settings = await $.settings.read();
+  const selected = model ?? await bounded($, () => $.session.model());
+  const settings = await bounded($, () => $.settings.read());
   const headers = await $.env.get('ANTHROPIC_CUSTOM_HEADERS').catch(() => undefined);
   const provider = /^\s*databricks-model-provider-service\s*:\s*([^\r\n]+)$/im.exec(headers ?? '')?.[1].trim();
-  const parts = (provider || settings.modelOverrides?.[selected] || selected).split('.', 3);
-  const legacy = parts.length < 3 || parts.some(part => !part);
+  // undefined: the route is unknown, so the recipe is neither added nor removed.
+  let legacy: boolean | undefined;
+  if (typeof selected === 'string' && settings && typeof settings === 'object') {
+    const parts = (provider || settings.modelOverrides?.[selected] || selected).split('.', 3);
+    legacy = parts.length < 3 || parts.some(part => !part);
+  }
   let body: Record<string, unknown>;
   try {
     const parsed: unknown = current ? JSON.parse(current) : {};
@@ -114,22 +168,24 @@ async function apply(
   // there, and a body ug never routed gains none. `flags !== null` is checked directly so
   // strict TypeScript narrows `flags` past its reassignment above.
   let recipe: string | undefined;
-  if (!legacy && flags !== null && isRoutingEnabled(flags)) {
+  if (legacy === false && flags !== null && isRoutingEnabled(flags)) {
     const configured = await $.env.get('SMART_ROUTER_NAME');
     recipe = typeof configured === 'string' && configured.trim() ? configured : DEFAULT_RECIPE;
-  } else if (!legacy && flags !== null && recordDisabledRecipe) {
+  } else if (legacy === false && flags !== null && recordDisabledRecipe) {
     // Explicit task controls record off even when a settings reload dropped the recipe field;
     // a session carrying only the marker never routed, so nothing is recorded for it.
     recipe = DISABLED_RECIPE;
-  } else if (!legacy && flags !== null && RECIPE_FIELD in body) {
+  } else if (legacy === false && flags !== null && RECIPE_FIELD in body) {
     recipe = DISABLED_RECIPE;
   }
+  // Even a step that leaves the body alone is in flight: a later step on the other route must wait for it.
+  if (flags !== null && legacy !== undefined) await enterRoute?.(legacy ? 'legacy' : 'uc');
   // An empty marker sets nothing, so a caller's `default_model` stays.
   const fields: Record<string, unknown> = {};
   if (recipe !== undefined && body[RECIPE_FIELD] !== recipe) fields[RECIPE_FIELD] = recipe;
   if (defaultModel && body[DEFAULT_MODEL_FIELD] !== defaultModel) fields[DEFAULT_MODEL_FIELD] = defaultModel;
   // Nothing added or removed leaves the caller's body byte-identical.
-  const removeRecipe = legacy && RECIPE_FIELD in body;
+  const removeRecipe = legacy === true && flags !== null && RECIPE_FIELD in body;
   if (Object.keys(fields).length === 0 && !removeRecipe) return;
   if (removeRecipe) delete body[RECIPE_FIELD];
   const merged = mergeExtraBody(removeRecipe ? JSON.stringify(body) : current, fields);
@@ -143,6 +199,7 @@ export function register(on: On): void {
   let coworkInitialized = false;
   let interactive: boolean | undefined;
   let runningVersion: string | undefined;
+  const gate = new RequestGate();
   on('env.set', {name: 'SMART_ROUTER_NAME'}, async ($, e, next) => {
     const result = await next(e);
     // Cowork can load its module after session.start and after the policy's first turn.step.
@@ -181,6 +238,8 @@ export function register(on: On): void {
   // Claude rebuilds its client per request and a settings reload resets the variable, so add the
   // recipe again before each one.
   on('turn.step', async function* ($, e, next) {
+    let release = () => {};
+    const enterRoute = async (route: string) => { release = await gate.enter((ms, fire) => $.clock.after(ms, fire), route); };
     await applyEntrypoint($, interactive, runningVersion);
     if (!e.agentId) currentMainTurn = e.turnId;
     if (await isCowork($)) {
@@ -198,11 +257,23 @@ export function register(on: On): void {
       }
       if (flags) states.set(key, flags);
       if (!e.agentId && states.size > 128) states.delete(states.keys().next().value!);
-      await apply($, flags ?? null, true, e.model);
+      await apply($, flags ?? null, true, e.model, enterRoute);
     } else {
-      await apply($, undefined, false, e.model);
+      await apply($, undefined, false, e.model, enterRoute);
     }
-    return yield* next(e);
+    const stream = next(e);
+    // The request is built before the first chunk arrives; releasing there frees the other route.
+    const firstChunkReleases = {
+      [Symbol.asyncIterator]() { return this; },
+      next: async (value?: unknown) => { try { return await stream.next(value as never); } finally { release(); } },
+      return: async (value?: unknown) => { release(); return stream.return(value as never); },
+      throw: async (error?: unknown) => { release(); return stream.throw(error); },
+    };
+    try {
+      return yield* firstChunkReleases;
+    } finally {
+      release();
+    }
   });
   on('session.end', ($, e, next) => {
     mainTurns.clear();

@@ -909,7 +909,9 @@ file, then the user's `~/.codex/config.toml`). It is fixed at launch as a static
 entry (a native `/model` switch never rewrites it), and it is absent when no settings
 model exists — a caller's `-m`/`--model`, a `-c model=` override, a `-p` profile and ug's
 own pins never feed it.
-Every routed launch also adds `smart_router_recipe_name`.
+Every routed launch also adds `smart_router_recipe_name`, except a Claude launch whose request
+model is a legacy `databricks-*` route: gateway V2 rejects the field there, so the recipe mod omits it
+and strips a stale one (see [Claude mod](docs/claude-mod.md)).
 Main turns add `smart_router_state` (`on` or `off`), except under a routed
 `ug codex app-server`, which has no interposer.
 The hook stamps child task names with `__sr_on` or `__sr_off`, which Codex places in

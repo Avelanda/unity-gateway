@@ -815,13 +815,13 @@ def test_recipe_metadata_matches_gateway_model_route(
         "SMART_ROUTER_NAME": "task_v3",
     }
     root = tmp_path / "routed"
-    managed = None
-    if Path("/etc/claude-code/managed-settings.json").is_file():
-        managed = _enable_header_mod({}, root / "managed-mod")
-        managed["env"] = {
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-            "CLAUDE_CODE_USE_GATEWAY": "1",
-        }
+    # The managed policy is mounted over /etc/claude-code for this process only, so the run does
+    # not depend on the host's own policy file.
+    managed = _enable_header_mod({}, root / "managed-mod")
+    managed["env"] = {
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_USE_GATEWAY": "1",
+    }
     reply = {
         "content": [{"type": "text", "text": "done"}],
         "usage": {"input_tokens": 10, "output_tokens": 5},

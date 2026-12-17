@@ -1,5 +1,5 @@
 import type { On } from 'claude-code';
-import { expect, test } from 'claude-code/testing';
+import { expect, mock, test } from 'claude-code/testing';
 import { DEFAULT_MODEL_FIELD, RECIPE_FIELD } from '../hooks/constants.ts';
 import { withEntrypoint } from '../hooks/register.ts';
 
@@ -7,10 +7,16 @@ const start = { surface: 'terminal', isInteractive: true, cwd: '/work' } as cons
 const body = '{"caller_field":"keep"}';
 const routed = { ENABLE_SMART_ROUTING_V2: '0', ENABLE_SMART_ROUTING_SUBAGENT_ONLY: '1' };
 
-function setup(on: On, env: Record<string, string | undefined>, version = '2.1.290') {
+// The mock clock every setup registers, for tests that advance a deadline.
+let clock: ReturnType<typeof mock.clock>;
+
+function setup(on: On, env: Record<string, string | undefined>, version = '2.1.290', routeReads = true) {
+  clock = mock.clock(on);
   on('session.version', () => ({ value: { version } }));
-  on('session.model', () => ({ value: env.ANTHROPIC_MODEL ?? 'system.ai.claude-opus-4-8' }));
-  on('settings.read', () => ({ value: {} }));
+  if (routeReads) {
+    on('session.model', () => ({ value: env.ANTHROPIC_MODEL ?? 'system.ai.claude-opus-4-8' }));
+    on('settings.read', () => ({ value: {} }));
+  }
   on('env.get', ($, e) => ({ value: env[e.name] }));
   on('env.set', ($, e) => { env[e.name] = e.value; return { value: undefined }; });
   on('session.start', ($, e) => ({ cwd: e.cwd }));
@@ -102,6 +108,65 @@ test('legacy model routes remove stale recipe fields before launch and every req
     expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual(recipe === undefined
       ? {caller_field: 'keep'} : {caller_field: 'keep', smart_router_recipe_name: recipe});
   }
+});
+
+test('a marker-only session keeps a caller-owned recipe field on legacy models', async ($, on) => {
+  const caller = '{"caller_field":"keep","smart_router_recipe_name":"caller"}';
+  const env = setup(on, { ANTHROPIC_MODEL: 'databricks-claude-opus-4-8',
+    UG_CLAUDE_DEFAULT_MODEL: 'system.ai.claude-opus-5-5', CLAUDE_CODE_EXTRA_BODY: caller });
+  await $.session.start(start);
+  expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({
+    caller_field: 'keep', smart_router_recipe_name: 'caller', [DEFAULT_MODEL_FIELD]: 'system.ai.claude-opus-5-5',
+  });
+});
+
+test('a rejecting route read drops only the recipe adjustment', async ($, on) => {
+  const env = setup(on, { ...routed, SMART_ROUTER_NAME: 'task_v3', UG_CLAUDE_DEFAULT_MODEL: 'system.ai.claude-opus-5-5',
+    CLAUDE_CODE_EXTRA_BODY: body }, undefined, false);
+  on('settings.read', () => { throw new Error('settings unreadable'); });
+  on('session.model', () => { throw new Error('model unreadable'); });
+  const { event, chunk, result } = turn(on);
+  await $.session.start(start);
+  await stepTurn($.turn.step({ ...event, model: undefined as never }), chunk, result);
+  expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ caller_field: 'keep', [DEFAULT_MODEL_FIELD]: 'system.ai.claude-opus-5-5' });
+});
+
+test('a stalled route read is cut off at its deadline', async ($, on) => {
+  const env = setup(on, { ...routed, SMART_ROUTER_NAME: 'task_v3', UG_CLAUDE_DEFAULT_MODEL: 'system.ai.claude-opus-5-5',
+    CLAUDE_CODE_EXTRA_BODY: body }, undefined, false);
+  on('session.model', () => ({ value: 'system.ai.claude-opus-4-8' }));
+  on('settings.read', () => new Promise(() => {}));
+  const started = $.session.start(start);
+  await clock.advance(5000);
+  await started;
+  expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ caller_field: 'keep', [DEFAULT_MODEL_FIELD]: 'system.ai.claude-opus-5-5' });
+});
+
+test('parallel steps on different routes never build a request under the other route body', async ($, on) => {
+  const env = setup(on, { ...routed, SMART_ROUTER_NAME: 'task_v3', CLAUDE_CODE_EXTRA_BODY: body });
+  const seen: Record<string, string | undefined> = {};
+  let releaseLegacy!: () => void;
+  const legacyHeld = new Promise<void>((resolve) => { releaseLegacy = resolve; });
+  on('turn.step', async function* (_$, e) {
+    seen[e.turnId] = env.CLAUDE_CODE_EXTRA_BODY;
+    if (e.turnId === 'legacy') await legacyHeld;
+    yield { kind: 'text', index: 0, text: 'x' } as const;
+    return { turnId: e.turnId, index: e.index, answer: 'x', toolUses: [], stopReason: 'end_turn', usage: null } as const;
+  });
+  const step = (turnId: string, model: string) => $.turn.step({ turnId, agentId: turnId, index: 0, model, messageCount: 1 });
+  const legacy = step('legacy', 'databricks-claude-opus-4-8');
+  const legacyFirst = legacy.next();
+  await Promise.resolve();
+  const uc = step('uc', 'system.ai.claude-opus-4-8');
+  const ucFirst = uc.next();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  // The legacy request is still being built, so the UC step has not rewritten the body.
+  expect(seen.uc).toBeUndefined();
+  releaseLegacy();
+  await legacyFirst;
+  await ucFirst;
+  expect(JSON.parse(seen.legacy!)).toEqual({ caller_field: 'keep' });
+  expect(JSON.parse(seen.uc!)).toEqual({ caller_field: 'keep', [RECIPE_FIELD]: 'task_v3' });
 });
 
 test('a provider-service header keeps attribution for its bare upstream model', async ($, on) => {
