@@ -5654,7 +5654,9 @@ def test_spawn_hook_drops_a_late_pick(monkeypatch, tmp_path, command, event, sta
     from ucode.smart_routing import codex_routing
 
     monkeypatch.setenv("ENABLE_SMART_ROUTING_V2", "1")
-    monkeypatch.setenv("UCODE_SESSION_ENV_FILE", str(tmp_path / "session.env"))
+    controls = tmp_path / "session.env"
+    controls.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("UCODE_SESSION_ENV_FILE", str(controls))
     monkeypatch.setattr(routing, "SPAWN_ROUTE_BUDGET_S", 0.25)
     monkeypatch.setattr(v2.claude_routing, "DECISIONS_PATH", tmp_path / "decisions.jsonl")
     release = threading.Event()

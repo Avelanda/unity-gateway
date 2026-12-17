@@ -138,10 +138,12 @@ function hasLegacyRoutingHook(settings: unknown, tool: string): boolean {
 // process. The outer limit includes time spent before the Python hook starts.
 const SPAWN_ROUTE_BUDGET_MS = 10000
 
-// Without a clock the optional route cannot prove it has any budget left.
+// Without an initial clock reserve five seconds for root publication and
+// split the rest between settings and routing. Never reset the full budget.
 async function routeBudgetLeft($: any, start: number | undefined): Promise<number> {
   const current = await now($)
-  if (start === undefined || current === undefined || current < start) return 0
+  if (start === undefined) return SPAWN_ROUTE_BUDGET_MS / 4
+  if (current === undefined || current < start) return 0
   return Math.max(0, SPAWN_ROUTE_BUDGET_MS - (current - start))
 }
 

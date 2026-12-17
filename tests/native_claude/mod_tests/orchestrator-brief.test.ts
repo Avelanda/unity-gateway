@@ -1163,12 +1163,12 @@ test('a stalled legacy settings read routes after the five-second deadline', asy
 });
 
 for (const stage of ['root', 'settings', 'clock']) {
-  test(`an expired or unreadable spawn budget at ${stage} leaves no routing spinner`, async () => {
+  test(`a spawn budget interrupted at ${stage} leaves no routing spinner`, async () => {
     let hook: any;
     let render: any;
     let now = 0;
     let settingsReads = 0;
-    let processRuns = 0;
+    const timeouts: number[] = [];
     registerSubagentRouting(((event: string, ...args: any[]) => {
       if (event === 'tool.call') hook = args.at(-1);
       if (event === 'ui.render' && args[0]?.component === 'Spinner') render = args.at(-1);
@@ -1177,7 +1177,7 @@ for (const stage of ['root', 'settings', 'clock']) {
     const engine = {
       session: { id: async () => 's1', model: async () => 'root' },
       settings: { read: async () => { settingsReads++; now = 10000; return {}; } },
-      process: { run: async () => { processRuns++; return { exitCode: 0, stderr: '', stdout: '' }; } },
+      process: { run: async (_: unknown, init: {timeoutMs: number}) => { timeouts.push(init.timeoutMs); return { exitCode: 0, stderr: '', stdout: '' }; } },
       clock: {
         now: () => { if (stage === 'clock') throw new Error('unavailable'); return now; },
         after: () => ({ cancel() {} }), every: () => ({ cancel() {} }),
@@ -1189,8 +1189,8 @@ for (const stage of ['root', 'settings', 'clock']) {
       { tool: 'Agent', tool_use_id: 'tool-1', prompt: 'inspect', subagent_type: 'worker' },
       async () => ({ result: 'original spawn' }),
     );
-    expect(settingsReads).toBe(stage === 'settings' ? 1 : 0);
-    expect(processRuns).toBe(0);
+    expect(settingsReads).toBe(stage === 'root' ? 0 : 1);
+    expect(timeouts).toEqual(stage === 'clock' ? [2500] : []);
     expect(result).toEqual({ result: 'original spawn' });
     const spinner = { props: { message: 'Working' } };
     expect(await render(engine, spinner, async (e: any) => e)).toEqual(spinner);
