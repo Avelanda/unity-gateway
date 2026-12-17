@@ -148,19 +148,24 @@ test('parallel route timeout keeps the latest body and does not lose a request',
   const seen: Record<string, string | undefined> = {};
   let releaseLegacy!: () => void;
   const legacyHeld = new Promise<void>((resolve) => { releaseLegacy = resolve; });
+  let signalStarted!: () => void;
+  const legacyStarted = new Promise<void>((resolve) => { signalStarted = resolve; });
   on('turn.step', async function* (_$, e) {
     seen[e.turnId] = env.CLAUDE_CODE_EXTRA_BODY;
-    if (e.turnId === 'legacy') await legacyHeld;
+    if (e.turnId === 'legacy') {
+      signalStarted();
+      await legacyHeld;
+    }
     yield { kind: 'text', index: 0, text: 'x' } as const;
     return { turnId: e.turnId, index: e.index, answer: 'x', toolUses: [], stopReason: 'end_turn', usage: null } as const;
   });
   const step = (turnId: string, model: string) => $.turn.step({ turnId, agentId: turnId, index: 0, model, messageCount: 1 });
   const legacy = step('legacy', 'databricks-claude-opus-4-8');
   const legacyFirst = legacy.next();
-  await Promise.resolve();
+  await legacyStarted;
   const uc = step('uc', 'system.ai.claude-opus-4-8');
   const ucFirst = uc.next();
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await clock.advance(0);
   // The opposite route waits behind the legacy request until the bounded gate expires.
   expect(seen.uc).toBeUndefined();
   expect(seen.legacy).toBeDefined();
