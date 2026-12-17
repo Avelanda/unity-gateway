@@ -1,7 +1,7 @@
 import type { On } from 'claude-code';
 import { expect, mock, test } from 'claude-code/testing';
 import { DEFAULT_MODEL_FIELD, RECIPE_FIELD } from '../hooks/constants.ts';
-import { withEntrypoint } from '../hooks/register.ts';
+import { register, withEntrypoint } from '../hooks/register.ts';
 
 const start = { surface: 'terminal', isInteractive: true, cwd: '/work' } as const;
 const body = '{"caller_field":"keep"}';
@@ -193,57 +193,92 @@ test('parallel route timeout uses a no-recipe fallback without losing requests',
   expect(JSON.parse(seen['uc-after-timeout']!)).toEqual({ caller_field: 'latest', [RECIPE_FIELD]: 'task_v3' });
 });
 
-test('late Cowork recipe initialization waits for an in-flight legacy request', async ($, on) => {
-  const env = setup(on, {
-    ...routed, SMART_ROUTER_NAME: 'task_v3', UCODE_SESSION_ENV_FILE: '/session/env.json',
-    CLAUDE_CODE_EXTRA_BODY: body,
-  });
-  const seen: Record<string, string | undefined> = {};
-  let allowLegacyDispatch!: () => void;
-  const legacyDispatch = new Promise<void>((resolve) => { allowLegacyDispatch = resolve; });
-  let signalLegacyStarted!: () => void;
-  const legacyStarted = new Promise<void>((resolve) => { signalLegacyStarted = resolve; });
-  let signalRecipeSetApplied!: () => void;
-  const recipeSetApplied = new Promise<void>((resolve) => { signalRecipeSetApplied = resolve; });
-  let recipeName = env.SMART_ROUTER_NAME;
-  on('fs.read', () => ({value: JSON.stringify({ENABLE_SMART_ROUTING_SUBAGENT_ONLY: '1'})}));
-  Object.defineProperty(env, 'SMART_ROUTER_NAME', {
-    configurable: true,
-    get: () => recipeName,
-    set: (value: string | undefined) => {
-      recipeName = value;
-      signalRecipeSetApplied();
-    },
-  });
-  on('turn.step', async function* (_$, e) {
-    if (e.turnId === 'legacy') {
-      signalLegacyStarted();
-      await legacyDispatch;
-    }
-    seen[e.turnId] = env.CLAUDE_CODE_EXTRA_BODY;
-    yield { kind: 'text', index: 0, text: 'x' } as const;
-    return { turnId: e.turnId, index: e.index, answer: 'x', toolUses: [], stopReason: 'end_turn', usage: null } as const;
-  });
-  await $.session.start(start);
-  const legacy = $.turn.step({ turnId: 'legacy', agentId: 'legacy', index: 0,
-    model: 'databricks-claude-opus-4-8', messageCount: 1 });
-  const legacyFirst = legacy.next();
-  await legacyStarted;
+test('late Cowork recipe initialization waits for an in-flight legacy request', async () => {
+  const handlers: { envSet?: any; turnStep?: any } = {};
+  const capture = ((event: string, filter: any, handler: any) => {
+    const registered = handler ?? filter;
+    if (event === 'env.set' && filter?.name === 'SMART_ROUTER_NAME') handlers.envSet = registered;
+    if (event === 'turn.step') handlers.turnStep = registered;
+  }) as On;
+  register(capture);
 
-  // The native Cowork module can appear after session start and the first turn began.
+  const env: Record<string, string | undefined> = {
+    ...routed, SMART_ROUTER_NAME: 'task_v3', UCODE_SESSION_ENV_FILE: '/session/env.json',
+    CLAUDE_CODE_EXTRA_BODY: '{"caller_field":"keep","smart_router_recipe_name":"stale"}',
+  };
+  const bodyWrites: string[] = [];
+  let gateWaits = 0;
+  let signalCoworkHeaders!: () => void;
+  const coworkHeadersRead = new Promise<void>((resolve) => { signalCoworkHeaders = resolve; });
+  const engine = {
+    env: {
+      get: async (name: string) => {
+        if (name === 'ANTHROPIC_CUSTOM_HEADERS' && env.UCODE_SESSION_ENV_FILE?.endsWith('.cowork.json')) {
+          signalCoworkHeaders();
+        }
+        return env[name];
+      },
+      set: async (name: string, value: string) => {
+        env[name] = value;
+        if (name === 'CLAUDE_CODE_EXTRA_BODY') bodyWrites.push(value);
+      },
+    },
+    session: { model: async () => 'system.ai.claude-opus-4-8' },
+    settings: { read: async () => ({}) },
+    fs: {
+      read: async (path: string) => path.endsWith('.cowork.json')
+        ? JSON.stringify({ ENABLE_SMART_ROUTING_SUBAGENT_ONLY: '1' }) : '{}',
+    },
+    clock: {
+      after: (ms: number, _fire: () => void) => {
+        if (ms === 30_000) gateWaits += 1;
+        return { cancel() {} };
+      },
+    },
+  };
+  expect(handlers.envSet).toBeDefined();
+  expect(handlers.turnStep).toBeDefined();
+
+  let allowDispatch!: () => void;
+  const dispatch = new Promise<void>((resolve) => { allowDispatch = resolve; });
+  let signalTurnNext!: () => void;
+  const turnNext = new Promise<void>((resolve) => { signalTurnNext = resolve; });
+  let legacyBody: string | undefined;
+  const event = { turnId: 'legacy', index: 0, model: 'databricks-claude-opus-4-8', messageCount: 1 };
+  const chunk = { kind: 'text', index: 0, text: 'x' } as const;
+  const result = { turnId: event.turnId, index: event.index, answer: 'x', toolUses: [], stopReason: 'end_turn', usage: null } as const;
+  const legacy = handlers.turnStep(engine, event, () => {
+    signalTurnNext();
+    return (async function* () {
+      await dispatch;
+      legacyBody = env.CLAUDE_CODE_EXTRA_BODY;
+      yield chunk;
+      return result;
+    })();
+  });
+  const legacyFirst = legacy.next();
+  await turnNext;
+  expect(bodyWrites).toEqual(['{"caller_field":"keep"}']);
+
+  // Exercise the registered native env.set hook with its supported event context.
   env.UCODE_SESSION_ENV_FILE = '/session/controls.cowork.json';
   let recipeSetFinished = false;
-  const recipeSet = $.env.set('SMART_ROUTER_NAME', 'task_v3').then(() => { recipeSetFinished = true; });
-  await recipeSetApplied;
-  await clock.advance(0);
+  const recipeSet = handlers.envSet(engine, { name: 'SMART_ROUTER_NAME', value: 'task_v3' }, async (e: any) => {
+    env[e.name] = e.value;
+    return { value: undefined };
+  }).then(() => { recipeSetFinished = true; });
+  await coworkHeadersRead;
+  for (let index = 0; index < 24; index += 1) await Promise.resolve();
+  expect(gateWaits).toBe(2);
   expect(recipeSetFinished).toBe(false);
+  expect(bodyWrites).toHaveLength(1);
   expect(env.CLAUDE_CODE_EXTRA_BODY).toBe('{"caller_field":"keep"}');
 
-  allowLegacyDispatch();
-  expect(await legacyFirst).toEqual({ done: false, value: { kind: 'text', index: 0, text: 'x' } });
+  allowDispatch();
+  expect(await legacyFirst).toEqual({ done: false, value: chunk });
   await legacy.next();
   await recipeSet;
-  expect(JSON.parse(seen.legacy!)).toEqual({ caller_field: 'keep' });
+  expect(legacyBody).toBe('{"caller_field":"keep"}');
   expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ caller_field: 'keep', [RECIPE_FIELD]: 'task_v3' });
 });
 
