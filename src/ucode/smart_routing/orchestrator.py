@@ -1111,7 +1111,12 @@ def _write_private_text(path: Path, text: str) -> None:
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", dir=path.parent, prefix=f".{path.name}.", delete=False, encoding="utf-8"
+            mode="w",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            delete=False,
+            encoding="utf-8",
+            newline="",
         ) as handle:
             temporary = Path(handle.name)
             handle.write(text)
@@ -1119,6 +1124,13 @@ def _write_private_text(path: Path, text: str) -> None:
     finally:
         if temporary is not None:
             _remove_state_file(temporary)
+
+
+def _read_private_text(path: Path) -> str:
+    # Exact text, as written: universal newlines would turn a prompt's "\r\n" into "\n", so the
+    # stored task would never equal the transcript's request and no brief would be composed.
+    with open(path, encoding="utf-8", newline="") as handle:
+        return handle.read()
 
 
 def _remember_user_task(payload: dict, *, agent: str) -> bool:
@@ -1981,7 +1993,7 @@ def pinned_pick(
             if agent == AGENT_CLAUDE and (
                 task_path is None
                 or not _claude_request_matches(
-                    payload, task_path.read_text(encoding="utf-8").strip(), request_cache
+                    payload, _read_private_text(task_path).strip(), request_cache
                 )
             ):
                 return None
@@ -2232,7 +2244,7 @@ def with_verbatim_brief(
     if field is None or path is None:
         return payload
     try:
-        task = path.read_text(encoding="utf-8").strip()
+        task = _read_private_text(path).strip()
     except FileNotFoundError:
         return payload
     except (OSError, UnicodeError) as error:
