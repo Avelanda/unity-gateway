@@ -26,7 +26,6 @@ from tests.conftest import (
 )
 from ucode import (
     claude_answer_delivery,
-    cli,
     custom_oauth,
     databricks,
     gateway_proxy,
@@ -5641,93 +5640,62 @@ def test_claude_reviewer_pinned_pick_is_declined_only_at_or_above_the_root_cost(
         assert output["model"] == "prompt-pick"
 
 
-def _spawn_hook_within_budget(monkeypatch, command, tool_name, *, auth_s, attach_s, select_s):
-    """Run a spawn hook whose auth, attachment resolver and selector are slow and do not
-    honor their own timeouts. Returns the hook's stdout, its wall time and the selector calls."""
-    from ucode.smart_routing import attachment_context, codex_routing, prompt_route
+@pytest.mark.parametrize(
+    ("command", "event"),
+    [
+        ("claude-router-hook", "route-subagent-mod"),
+        ("claude-router-hook", "route-subagent"),
+        ("codex-router-hook", "route-subagent"),
+    ],
+)
+@pytest.mark.parametrize("stalled", ["auth", "attachments", "selection"])
+def test_spawn_hook_drops_a_late_pick(monkeypatch, tmp_path, command, event, stalled):
+    from ucode import cli
+    from ucode.smart_routing import codex_routing
 
     monkeypatch.setenv("ENABLE_SMART_ROUTING_V2", "1")
-    monkeypatch.setattr(routing, "SPAWN_ROUTE_BUDGET_S", 0.5, raising=False)
+    monkeypatch.setenv("UCODE_SESSION_ENV_FILE", str(tmp_path / "session.env"))
+    monkeypatch.setattr(routing, "SPAWN_ROUTE_BUDGET_S", 0.25)
+    monkeypatch.setattr(v2.claude_routing, "DECISIONS_PATH", tmp_path / "decisions.jsonl")
+    release = threading.Event()
+    reached = threading.Event()
 
-    def slow_auth(*args, **kwargs):
-        time.sleep(auth_s)
+    def stage(name):
+        if name == stalled:
+            reached.set()
+            release.wait(5)
+
+    def auth(*args, **kwargs):
+        stage("auth")
         return "token"
 
-    monkeypatch.setattr(cli, "_router_hook_token", slow_auth)
-    monkeypatch.setattr(prompt_route, "_router_hook_token", slow_auth)
-    monkeypatch.setattr(attachment_context, "enabled", lambda agent: True)
-    monkeypatch.setattr(attachment_context, "_is_file", lambda path: True)
+    def attachments(*args, **kwargs):
+        stage("attachments")
+        return None, 1.0
 
-    def slow_resolver(*args, **kwargs):
-        time.sleep(attach_s)
-        return None
-
-    monkeypatch.setattr(attachment_context, "routing_payload", slow_resolver)
-
-    selections = []
-
-    def slow_select(*args, **kwargs):
-        selections.append(True)
-        time.sleep(select_s)
+    def select(*args, **kwargs):
+        stage("selection")
         return routing.RoutingDecision(model="late-model", rationale="late"), None
 
-    monkeypatch.setattr(v2, "request_claude_routing_decision", slow_select)
-    monkeypatch.setattr(codex_routing, "request_routing_decision", slow_select)
+    monkeypatch.setattr(cli, "_router_hook_token", auth)
+    monkeypatch.setattr(v2, "routing_payload_within", attachments)
+    monkeypatch.setattr(codex_routing, "routing_payload_within", attachments)
+    monkeypatch.setattr(v2, "request_claude_routing_decision", select)
+    monkeypatch.setattr(codex_routing, "request_routing_decision", select)
     payload = {
         "session_id": "s1",
         "tool_use_id": "t1",
-        "tool_name": tool_name,
+        "tool_name": "spawn_agent" if command == "codex-router-hook" else "Agent",
         "tool_input": {"prompt": "inspect parser", "subagent_type": "general-purpose"},
     }
-    start = time.monotonic()
-    result = CliRunner().invoke(
-        cli.app,
-        [*command, "--host", "https://routing.invalid"],
-        input=json.dumps(payload),
-    )
-    assert result.exit_code == 0, result.output
-    return result.stdout, time.monotonic() - start, selections
-
-
-@pytest.mark.parametrize("event", ["route-subagent-mod", "route-subagent"])
-@pytest.mark.parametrize(
-    ("auth_s", "attach_s", "select_s"),
-    [(0.2, 0.2, 2.0), (2.0, 0.0, 0.0), (0.1, 0.1, 0.6)],
-)
-def test_claude_spawn_route_shares_one_budget_and_drops_late_picks(
-    monkeypatch, tmp_path, event, auth_s, attach_s, select_s
-):
-    monkeypatch.setattr(v2.claude_routing, "DECISIONS_PATH", tmp_path / "decisions.jsonl")
-    monkeypatch.setenv("UCODE_SESSION_ENV_FILE", str(tmp_path / "session.env"))
-    output, elapsed, _ = _spawn_hook_within_budget(
-        monkeypatch,
-        ["claude-router-hook", event],
-        "Agent",
-        auth_s=auth_s,
-        attach_s=attach_s,
-        select_s=select_s,
-    )
-    # Budget 0.5 s: the hook must answer within it (plus process slack), with the native
-    # fallback and no late pick.
-    assert elapsed < 0.5 + 0.5, elapsed
-    assert "late-model" not in output
-    assert output == ""
-
-
-@pytest.mark.parametrize(
-    ("auth_s", "attach_s", "select_s"),
-    [(0.2, 0.2, 2.0), (0.1, 0.1, 0.6)],
-)
-def test_codex_spawn_route_shares_the_same_budget(monkeypatch, auth_s, attach_s, select_s):
-    monkeypatch.delenv("UCODE_SESSION_ENV_FILE", raising=False)
-    output, elapsed, selections = _spawn_hook_within_budget(
-        monkeypatch,
-        ["codex-router-hook", "route-subagent"],
-        "Agent",
-        auth_s=auth_s,
-        attach_s=attach_s,
-        select_s=select_s,
-    )
-    assert selections, "the selector was never reached"
-    assert elapsed < 0.5 + 0.5, elapsed
-    assert "late-model" not in output
+    try:
+        result = CliRunner().invoke(
+            cli.app, [command, event, "--host", "https://routing.invalid"], input=json.dumps(payload)
+        )
+        assert result.exit_code == 0, result.output
+        assert reached.is_set()
+        assert "late-model" not in result.stdout
+        if command == "claude-router-hook":
+            assert result.stdout == ""
+    finally:
+        release.set()

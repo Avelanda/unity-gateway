@@ -154,15 +154,16 @@ def route_pre_tool_use(
     workspace: str,
     token: str,
     available_models: list[str],
+    timeout: float = REQUEST_TIMEOUT_S,
     audit_decision: bool = False,
     provider: str | None = None,
     show_notice: bool = True,
     deadline: float | None = None,
 ) -> dict[str, Any] | None:
-    """Route one Codex ``spawn_agent`` call and rewrite its model. ``deadline`` is the
-    spawn's absolute routing deadline; the hook passes the one it started before auth."""
+    """Route one Codex ``spawn_agent`` call and rewrite its model."""
     if deadline is None:
-        deadline = time.monotonic() + routing.SPAWN_ROUTE_BUDGET_S
+        deadline = time.monotonic() + min(timeout, routing.SPAWN_ROUTE_BUDGET_S)
+    record = None
     decline: str | None = None
     attribution = routing.attribution_headers(
         "codex",
@@ -171,41 +172,36 @@ def route_pre_tool_use(
         agent_id=payload.get("agent_id") or payload.get("session_id"),
         harness_headers=provider_http_headers(),
     )
-    started = time.monotonic()
+    if audit_decision:
+        started = time.monotonic()
 
-    def record(payload, task, decision, requested):
-        nonlocal decline
-        # An unknown price does not establish that the pick costs at least the root;
-        # compute it on this thread only after the bounded selector returns a pick.
-        decline = orchestrator.selective_decline(payload, decision.model, agent=AGENT_CODEX)
-        if not audit_decision:
-            return
-        routing_ms = round((time.monotonic() - started) * 1000)
-        logged = (
-            replace(decision, rationale="(declined) " + decision.rationale)
-            if decline is not None
-            else decision
-        )
-        # Bound diagnostic text without changing the router input or native hook output.
-        audit = replace(
-            logged,
-            rationale=logged.rationale[:MAX_AUDIT_RATIONALE_CHARS],
-            raw_rationale=logged.raw_rationale[:MAX_AUDIT_RATIONALE_CHARS]
-            if logged.raw_rationale is not None
-            else None,
-        )
-        # The decisions file is the pending store subagent starts reconcile
-        # against, and a declined reviewer never starts: writing its pick
-        # would leave a decision pending that a later spawn in the session
-        # gets attributed to. The declined pick and the router call it cost
-        # stay visible in the session log, marked "(declined)".
-        if decline is None:
-            routing.write_decision_record(
-                DECISIONS_PATH, payload, task, audit, requested, include_task_text=False
+        def record(payload, task, decision, requested):
+            routing_ms = round((time.monotonic() - started) * 1000)
+            logged = (
+                replace(decision, rationale="(declined) " + decision.rationale)
+                if decline is not None
+                else decision
             )
-        session_log.append_decision(
-            AGENT_CODEX, payload, task, logged, requested, routing_ms=routing_ms
-        )
+            # Bound diagnostic text without changing the router input or native hook output.
+            audit = replace(
+                logged,
+                rationale=logged.rationale[:MAX_AUDIT_RATIONALE_CHARS],
+                raw_rationale=logged.raw_rationale[:MAX_AUDIT_RATIONALE_CHARS]
+                if logged.raw_rationale is not None
+                else None,
+            )
+            # The decisions file is the pending store subagent starts reconcile
+            # against, and a declined reviewer never starts: writing its pick
+            # would leave a decision pending that a later spawn in the session
+            # gets attributed to. The declined pick and the router call it cost
+            # stay visible in the session log, marked "(declined)".
+            if decline is None:
+                routing.write_decision_record(
+                    DECISIONS_PATH, payload, task, audit, requested, include_task_text=False
+                )
+            session_log.append_decision(
+                AGENT_CODEX, payload, task, logged, requested, routing_ms=routing_ms
+            )
 
     orchestrator.note_spawn(payload, agent=AGENT_CODEX)
     payload = orchestrator.with_verbatim_brief(payload, agent=AGENT_CODEX)
@@ -220,6 +216,7 @@ def route_pre_tool_use(
     user_instruction = _latest_user_instruction() if policy_version else None
 
     def decide(task: str) -> tuple[RoutingDecision | None, str | None]:
+        nonlocal decline
         pinned = orchestrator.pinned_pick(
             payload, agent=AGENT_CODEX
         ) or orchestrator.explorer_root_pick(payload, available_models, agent=AGENT_CODEX)
@@ -229,25 +226,31 @@ def route_pre_tool_use(
             # The spawn's own task text drives the attachment payload; the
             # child's Codex session is not born yet, so the routing hook's
             # session id is the parent the child inherits items from.
-            attachments, _ = routing_payload_within(
-                max(0.0, deadline - time.monotonic()),
-                task,
-                None,
-                payload.get("session_id"),
-                agent=AGENT_CODEX,
+            attachments, request_timeout = routing_payload_within(
+                timeout, task, None, payload.get("session_id"), agent=AGENT_CODEX
             )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, routing.SPAWN_ROUTE_TIMED_OUT_REASON
             decision, reason = request_routing_decision(
                 workspace,
                 token,
                 task,
                 available_models,
-                timeout=deadline - time.monotonic(),
+                timeout=min(request_timeout, remaining),
                 attribution_headers=attribution,
                 policy_version=policy_version,
                 latest_user_instruction=user_instruction,
                 attachment_context=attachments,
                 **({"provider": provider} if provider else {}),
             )
+        # An unknown price does not establish that the pick costs at least the root;
+        # a failed router call likewise leaves the original delegation unchanged.
+        decline = (
+            orchestrator.selective_decline(payload, decision.model, agent=AGENT_CODEX)
+            if decision is not None
+            else None
+        )
         return decision, reason
 
     output = routing.route_spawn_tool(
@@ -261,7 +264,9 @@ def route_pre_tool_use(
         record_decision=record,
         deadline=deadline,
     )
-    return orchestrator.deny_output(decline) if decline else output
+    # The selector can still finish on its worker after a timeout. Only an
+    # accepted decision can decline the original spawn.
+    return orchestrator.deny_output(decline) if output is not None and decline else output
 
 
 def is_spawn_agent_tool(tool_name: Any) -> bool:

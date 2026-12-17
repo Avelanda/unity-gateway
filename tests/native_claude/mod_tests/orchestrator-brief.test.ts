@@ -1162,30 +1162,40 @@ test('a stalled legacy settings read routes after the five-second deadline', asy
   expect(routerTimeoutMs).toBe(5000);
 });
 
-test('an exhausted spawn budget skips router startup', async () => {
-  let hook: any;
-  let now = 0;
-  let settingsReads = 0;
-  let processRuns = 0;
-  registerSubagentRouting(((event: string, ...args: any[]) => { if (event === 'tool.call') hook = args.at(-1); }) as any,
-    { routeCommand: ['/bin/ug'] } as any,
-    undefined,
-    async () => { now = 10000; });
-  const engine = {
-    session: { id: async () => 's1', model: async () => 'root' },
-    settings: { read: async () => { settingsReads++; return {}; } },
-    process: { run: async () => { processRuns++; return { exitCode: 0, stderr: '', stdout: '' }; } },
-    clock: { now: () => now },
-  };
-  const result = await hook(
-    engine,
-    { tool: 'Agent', tool_use_id: 'tool-1', prompt: 'inspect', subagent_type: 'worker' },
-    async () => ({ result: 'original spawn' }),
-  );
-  expect(settingsReads).toBe(0);
-  expect(processRuns).toBe(0);
-  expect(result).toEqual({ result: 'original spawn' });
-});
+for (const stage of ['root', 'settings', 'clock']) {
+  test(`an expired or unreadable spawn budget at ${stage} leaves no routing spinner`, async () => {
+    let hook: any;
+    let render: any;
+    let now = 0;
+    let settingsReads = 0;
+    let processRuns = 0;
+    registerSubagentRouting(((event: string, ...args: any[]) => {
+      if (event === 'tool.call') hook = args.at(-1);
+      if (event === 'ui.render' && args[0]?.component === 'Spinner') render = args.at(-1);
+    }) as any, { routeCommand: ['/bin/ug'] } as any, undefined,
+    async () => { now = stage === 'root' ? 10000 : 5000; });
+    const engine = {
+      session: { id: async () => 's1', model: async () => 'root' },
+      settings: { read: async () => { settingsReads++; now = 10000; return {}; } },
+      process: { run: async () => { processRuns++; return { exitCode: 0, stderr: '', stdout: '' }; } },
+      clock: {
+        now: () => { if (stage === 'clock') throw new Error('unavailable'); return now; },
+        after: () => ({ cancel() {} }), every: () => ({ cancel() {} }),
+      },
+      ui: { invalidate() {}, log() {} },
+    };
+    const result = await hook(
+      engine,
+      { tool: 'Agent', tool_use_id: 'tool-1', prompt: 'inspect', subagent_type: 'worker' },
+      async () => ({ result: 'original spawn' }),
+    );
+    expect(settingsReads).toBe(stage === 'settings' ? 1 : 0);
+    expect(processRuns).toBe(0);
+    expect(result).toEqual({ result: 'original spawn' });
+    const spinner = { props: { message: 'Working' } };
+    expect(await render(engine, spinner, async (e: any) => e)).toEqual(spinner);
+  });
+}
 
 test('a registered stream reports its matching legacy hook', {
   options: { routeCommand: ['/bin/ug'], ENABLE_SUBAGENT_MODEL_IN_MAIN_TUI: '1' },

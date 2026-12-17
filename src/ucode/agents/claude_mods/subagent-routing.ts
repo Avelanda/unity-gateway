@@ -135,13 +135,13 @@ function hasLegacyRoutingHook(settings: unknown, tool: string): boolean {
 }
 
 // One spawn's routing wait, shared by the root wait, the settings read and the router
-// process. It matches the hook's own SPAWN_ROUTE_BUDGET_S; the hook gives up at the same point.
+// process. The outer limit includes time spent before the Python hook starts.
 const SPAWN_ROUTE_BUDGET_MS = 10000
 
-// The budget left at ``start``, never below 1 ms, so a late wait still gets one tick.
+// Without a clock the optional route cannot prove it has any budget left.
 async function routeBudgetLeft($: any, start: number | undefined): Promise<number> {
   const current = await now($)
-  if (start === undefined || current === undefined) return SPAWN_ROUTE_BUDGET_MS
+  if (start === undefined || current === undefined || current < start) return 0
   return Math.max(0, SPAWN_ROUTE_BUDGET_MS - (current - start))
 }
 
@@ -658,9 +658,10 @@ async function routeCall($: any, e: any, retry: boolean): Promise<string | undef
     const session_id = await $.session.id()
     sessionId = session_id
     const settingsWaitMs = Math.min(5000, await routeBudgetLeft($, budgetStart))
+    if (settingsWaitMs <= 0) throw new Error('Routing deadline reached')
     const legacyHookRegistered = await legacyHookMayBeRegistered($, tool, settingsWaitMs)
     const timeoutMs = await routeBudgetLeft($, budgetStart)
-    if (timeoutMs <= 0) return
+    if (timeoutMs <= 0) throw new Error('Routing deadline reached')
     const result = await $.process.run(command, {
       stdin: JSON.stringify({ session_id, agent_id: agentId, tool_use_id, tool_name: tool, tool_input: input, root_model: rootModel, _legacy_hook_registered: legacyHookRegistered, _brief_retry: retry }),
       timeoutMs,

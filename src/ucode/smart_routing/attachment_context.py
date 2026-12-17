@@ -241,5 +241,5 @@ def routing_payload_within(
     if not enabled(agent) or not _is_file(_resolver_path()):
         return None, timeout
     started = time.monotonic()
-    payload = routing_payload(prompt, session_id, parent_session_id, agent=agent, budget=timeout)
+    payload = routing_payload(prompt, session_id, parent_session_id, agent=agent)
     return payload, max(1.0, timeout - (time.monotonic() - started))

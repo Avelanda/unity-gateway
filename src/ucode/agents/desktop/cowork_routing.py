@@ -450,12 +450,8 @@ def hook_output(payload: object, config: dict, controls_config: dict | None = No
         # session id is not known at spawn time, so the payload's session id is
         # the parent the child inherits items from. The resolver's time comes
         # out of the request timeout.
-        attachments, _ = routing_payload_within(
-            max(0.0, deadline - time.monotonic()),
-            task,
-            None,
-            payload.get("session_id"),
-            agent=AGENT_CLAUDE,
+        attachments, request_timeout = routing_payload_within(
+            ROUTE_TIMEOUT_SECONDS, task, None, payload.get("session_id"), agent=AGENT_CLAUDE
         )
         decision, selection_error = routing.select_route(
             config["workspace"],
@@ -464,7 +460,7 @@ def hook_output(payload: object, config: dict, controls_config: dict | None = No
             routing.route_options_for(config["models"], "claude"),
             router_name=config["router_name"],
             provider=_provider(config),
-            timeout=deadline - time.monotonic(),
+            timeout=min(request_timeout, deadline - time.monotonic()),
             attribution_headers=attribution,
             # Cowork hook payloads carry the same session transcript_path as Claude Code.
             policy_version=policy_version,

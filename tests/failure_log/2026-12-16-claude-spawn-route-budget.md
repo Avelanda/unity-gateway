@@ -1,5 +1,5 @@
 - date: 2026-12-16
-- test: `tests/test_claude_smart_routing_v2.py::test_claude_spawn_route_shares_one_budget_and_drops_late_picks`
+- test: `tests/test_claude_smart_routing_v2.py::test_spawn_hook_drops_a_late_pick`
 - kind: caught regression
 - PR: #2468
 
