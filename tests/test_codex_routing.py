@@ -585,7 +585,10 @@ def test_late_pick_does_not_deny_the_spawn(monkeypatch):
     monkeypatch.setattr(
         codex_routing,
         "request_routing_decision",
-        lambda *args, **kwargs: (codex_routing.RoutingDecision(model="system.ai.gpt-5-6-sol"), None),
+        lambda *args, **kwargs: (
+            codex_routing.RoutingDecision(model="system.ai.gpt-5-6-sol"),
+            None,
+        ),
     )
     monkeypatch.setattr(
         codex_routing.orchestrator,

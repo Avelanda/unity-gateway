@@ -5639,6 +5639,8 @@ def test_claude_reviewer_pinned_pick_is_declined_only_at_or_above_the_root_cost(
         assert output == {"deny": orchestrator.SELECTIVE_DECLINE_REASON}
     else:
         assert output["model"] == "prompt-pick"
+
+
 def _spawn_hook_within_budget(monkeypatch, command, tool_name, *, auth_s, attach_s, select_s):
     """Run a spawn hook whose auth, attachment resolver and selector are slow and do not
     honor their own timeouts. Returns the hook's stdout, its wall time and the selector calls."""

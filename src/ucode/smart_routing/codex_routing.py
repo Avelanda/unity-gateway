@@ -163,7 +163,6 @@ def route_pre_tool_use(
     spawn's absolute routing deadline; the hook passes the one it started before auth."""
     if deadline is None:
         deadline = time.monotonic() + routing.SPAWN_ROUTE_BUDGET_S
-    record = None
     decline: str | None = None
     attribution = routing.attribution_headers(
         "codex",
@@ -178,9 +177,7 @@ def route_pre_tool_use(
         nonlocal decline
         # An unknown price does not establish that the pick costs at least the root;
         # compute it on this thread only after the bounded selector returns a pick.
-        decline = orchestrator.selective_decline(
-            payload, decision.model, agent=AGENT_CODEX
-        )
+        decline = orchestrator.selective_decline(payload, decision.model, agent=AGENT_CODEX)
         if not audit_decision:
             return
         routing_ms = round((time.monotonic() - started) * 1000)
