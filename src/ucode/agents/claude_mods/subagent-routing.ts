@@ -604,8 +604,9 @@ async function routeCall($: any, e: any, retry: boolean): Promise<string | undef
   if (!command.length || e.subagent_type === 'fork' || e.resume) return
   const budgetStart = await now($)
   await routing.waitForRoot?.($)
-  if (e.tool_use_id && (records.has(e.tool_use_id) || attempted.has(e.tool_use_id))) return
   if (await routeBudgetLeft($, budgetStart) <= 0) return
+  // Reserve the call before another waiter can resume.
+  if (e.tool_use_id && (records.has(e.tool_use_id) || attempted.has(e.tool_use_id))) return
   const { tool, tool_use_id, agentId, ...input } = e
   if (tool_use_id) attempted.add(tool_use_id)
   let selected = ''
